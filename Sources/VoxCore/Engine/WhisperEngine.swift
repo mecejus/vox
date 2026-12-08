@@ -31,20 +31,17 @@ public final class WhisperEngine: Transcriber {
     // C strings handed to whisper_full must outlive the call; kept for the
     // engine's lifetime instead of re-created per dictation.
     private let languageC: UnsafeMutablePointer<CChar>
-    private let promptC: UnsafeMutablePointer<CChar>?
     private let abort = AbortFlag()
 
     public init(_ options: Options) {
         self.options = options
         languageC = strdup(options.language.isEmpty ? "auto" : options.language)!
-        promptC = options.prompt.isEmpty ? nil : strdup(options.prompt)
         WhisperEngine.installLogHook()
     }
 
     deinit {
         unload()
         free(languageC)
-        free(promptC)
     }
 
     public var isLoaded: Bool { ctx != nil }
@@ -85,7 +82,16 @@ public final class WhisperEngine: Transcriber {
     }
 
     public func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval) throws -> String {
+        try transcribe(samples, timeout: timeout, context: "")
+    }
+
+    public func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval, context: String) throws -> String {
         guard let ctx else { throw TranscribeError.notLoaded }
+        // The configured prompt (vocabulary, style), then the text just
+        // before this audio. Whisper reads the prompt as preceding speech.
+        let prompt = [options.prompt, context].filter { !$0.isEmpty }.joined(separator: " ")
+        let promptC: UnsafeMutablePointer<CChar>? = prompt.isEmpty ? nil : strdup(prompt)
+        defer { free(promptC) }
         guard samples.baseAddress != nil, !samples.isEmpty else { return "" }
 
         abort.deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeout * 1e9)
@@ -99,17 +105,18 @@ public final class WhisperEngine: Transcriber {
             let audioCtx = max(options.minContext, needed)
             if audioCtx < full {
                 lastStats.audioContext = audioCtx
-                let text = try run(ctx, samples, audioCtx: audioCtx, timeout: timeout)
+                let text = try run(ctx, samples, audioCtx: audioCtx, prompt: promptC, timeout: timeout)
                 if !Self.looksDegenerate(text, seconds: seconds) { return text }
                 lastStats.fellBack = true
                 log.info("fast_decode_fallback", ["seconds": seconds, "audio_ctx": audioCtx])
             }
         }
         lastStats.audioContext = 0
-        return try run(ctx, samples, audioCtx: 0, timeout: timeout)
+        return try run(ctx, samples, audioCtx: 0, prompt: promptC, timeout: timeout)
     }
 
-    private func run(_ ctx: OpaquePointer, _ samples: UnsafeBufferPointer<Float>, audioCtx: Int, timeout: TimeInterval) throws -> String {
+    private func run(_ ctx: OpaquePointer, _ samples: UnsafeBufferPointer<Float>, audioCtx: Int,
+                     prompt: UnsafeMutablePointer<CChar>?, timeout: TimeInterval) throws -> String {
         var p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         p.n_threads = Int32(options.threads)
         p.language = UnsafePointer(languageC)
@@ -117,6 +124,8 @@ public final class WhisperEngine: Transcriber {
         p.translate = false
         // Each dictation stands alone. Carrying the previous text over as a
         // prompt makes one misheard phrase leak into the next dictation.
+        // Within one long dictation, the pipeline passes the previous
+        // chunk's text explicitly (`context`).
         p.no_context = true
         p.no_timestamps = true
         p.single_segment = false
@@ -127,7 +136,7 @@ public final class WhisperEngine: Transcriber {
         p.suppress_blank = true
         p.suppress_nst = true
         p.audio_ctx = Int32(audioCtx)
-        if let promptC { p.initial_prompt = UnsafePointer(promptC) }
+        if let prompt { p.initial_prompt = UnsafePointer(prompt) }
         p.abort_callback = { data in
             guard let data else { return false }
             let a = Unmanaged<AbortFlag>.fromOpaque(data).takeUnretainedValue()

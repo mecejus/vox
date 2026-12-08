@@ -12,6 +12,31 @@ public enum Speech {
     /// many samples needed fixing. A corrupt chunk then costs a click in the
     /// audio instead of a poisoned model input.
     @discardableResult
+    /// The quietest moment in the last `within` samples of `s`: the middle
+    /// of the 30 ms stretch with the least energy, which in running speech
+    /// falls between words. Where a chunk is cut when no pause comes.
+    public static func quietestPoint(_ s: UnsafeBufferPointer<Float>, within: Int) -> Int {
+        let start = max(0, s.count - within)
+        let frames = (s.count - start) / frame
+        guard frames >= 1, let base = s.baseAddress else { return s.count }
+        var energy = [Float](repeating: 0, count: frames)
+        for i in 0..<frames {
+            var ms: Float = 0
+            vDSP_measqv(base + start + i * frame, 1, &ms, vDSP_Length(frame))
+            energy[i] = ms
+        }
+        let span = min(3, frames)
+        var best = 0
+        var bestSum = Float.infinity
+        var sum = energy[0..<span].reduce(0, +)
+        for i in 0...(frames - span) {
+            if i > 0 { sum += energy[i + span - 1] - energy[i - 1] }
+            // Ties go to the later point, so the chunk is as long as it can be.
+            if sum <= bestSum { bestSum = sum; best = i }
+        }
+        return start + best * frame + span * frame / 2
+    }
+
     public static func sanitize(_ s: UnsafeMutableBufferPointer<Float>) -> Int {
         var fixed = 0
         for i in s.indices {

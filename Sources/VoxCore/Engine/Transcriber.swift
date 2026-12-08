@@ -29,4 +29,13 @@ public protocol Transcriber: AnyObject {
     /// `samples` are 16 kHz mono. `timeout` bounds the call; past it the
     /// call is aborted and throws `.timedOut`.
     func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval) throws -> String
+    /// As above, with `context`: the text just before this audio in the
+    /// same dictation, so the model carries the sentence on.
+    func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval, context: String) throws -> String
+}
+
+public extension Transcriber {
+    func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval, context: String) throws -> String {
+        try transcribe(samples, timeout: timeout)
+    }
 }

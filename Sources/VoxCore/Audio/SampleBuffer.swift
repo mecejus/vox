@@ -32,6 +32,11 @@ public final class SampleBuffer: @unchecked Sendable {
         src.withUnsafeBufferPointer { append($0) }
     }
 
+    /// Forgets everything after the first `n` samples.
+    public func truncate(to n: Int) {
+        count = min(max(n, 0), count)
+    }
+
     public var samples: UnsafeBufferPointer<Float> { UnsafeBufferPointer(start: storage, count: count) }
 
     /// Empties the buffer. Pages a long recording touched are handed back to

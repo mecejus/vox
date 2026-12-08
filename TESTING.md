@@ -10,7 +10,7 @@ with an Apple M1 and 8 GB of RAM, running macOS 26.6.2. vox used
 scripts/swift.sh test
 ```
 
-**67 tests in 12 suites, all passing** (about 18 s). The integration tests use
+**74 tests in 12 suites, all passing** (about 23 s). The integration tests use
 `ggml-tiny.bin` and speech generated with macOS `say`, so no microphone is
 needed.
 
@@ -23,8 +23,8 @@ needed.
 | ConfigTests | defaults for missing keys, unsafe values clamped, first run writes defaults, malformed JSON, model path resolution |
 | LogTests | rotation keeps N files and stays bounded, one JSON object per line, level filtering |
 | FnTrackerTests | fn edges, other keys ignored, resync releases a key-up lost while the tap was disabled |
-| TextTests | WER, non-speech annotation stripping, decoder-loop detection |
-| BufferTests | fixed-capacity buffer, fixed-size pool, process stats |
+| TextTests | WER, non-speech annotation stripping, decoder-loop detection, chunk-join context and repeated-word removal |
+| BufferTests | fixed-capacity buffer and truncation, fixed-size pool, process stats, finding the quietest point between words |
 | PasteTests | against a private pasteboard: an app that reads 600 ms late still pastes the dictation (not the old clipboard), the clipboard is restored right after the read, a paste nothing reads stays on the clipboard, the dictation is marked transient and concealed, a copy made during the paste is kept, a failed keystroke restores and errors |
 | PipelineTests | the real pipeline with a scriptable fake model (see faults below) |
 | IntegrationTests | the real pipeline with whisper.cpp (see below) |
@@ -49,7 +49,7 @@ trim, whisper.cpp and the ordered output. It asserts WER < 0.25 and latency
 | Audio start failure | `failedStartIsReportedAndTheNextPressWorks` | Logged as an error. The next press works. |
 | Output (paste) failure | `failedPasteIsRetried`, `outputFailureDoesNotStopLaterDictations`, `nothingReadsItSoTheDictationStaysOnTheClipboard` | A failed paste is retried once. If both fail, later dictations are unaffected. A paste nothing reads stays on the clipboard. |
 | Backlog | `backlogRefusesNewPressInsteadOfGrowing` | With every buffer busy, a press is refused (logged). Capacity returns once the backlog drains. |
-| Long dictation | `longDictationIsSplitAtPauses`, `pauseDetectorFindsSilenceNotSpeech`, `longDictationInChunksKeepsEveryWord` (real model), `longRecordingRollsOverIntoChunks`, `recordingIsCappedWhenNoBufferIsFree` | Split at pauses after `chunkSeconds`; every chunk is delivered in order, and with the real model the joined text matches the whole script. A chunk with no pause rolls over when its buffer is full; the recording ends only if no buffer is free. |
+| Long dictation | `longDictationIsSplitAtPauses`, `continuousSpeechIsCutBeforeTheWindowFills`, `chunksCarryTheDictationSoFarAsContext`, `wordsRepeatedAcrossACutArePastedOnce`, `pauseDetectorFindsSilenceNotSpeech`, `longDictationInChunksKeepsEveryWord` (real model), `longRecordingRollsOverIntoChunks`, `recordingIsCappedWhenNoBufferIsFree` | Split at pauses; speech with no usable pause is cut at its quietest moment before `maxChunkSeconds`, so no chunk outgrows Whisper's window. Each chunk gets the dictation so far as context, a new dictation none, and a word repeated at the join is pasted once. Every chunk is delivered in order, and with the real model the joined text matches the whole script. The recording ends only if no buffer is free. |
 
 ## Latency: end of speech → text output
 
@@ -103,6 +103,37 @@ Accuracy, mean WER over the corpus with the default settings: **0.097**. Most
 of that is formatting rather than mistakes ("March 14th at 3.30" for "March
 fourteenth at three thirty", "30-second"). Lithuanian has one real word
 boundary error.
+
+## Long dictations: accuracy at the cuts
+
+Measured on 2026-12-08 on the same M1, model and settings, with
+`vox transcribe` (the full pipeline, fed at 8× real time). Four clips of
+70–77 s generated with `say` (English: Samantha, Daniel, Karen; Lithuanian:
+Ona), with long, comma-heavy sentences, so cuts fall mid-sentence. WER
+against the spoken text:
+
+| clip | before | after |
+|---|---|---|
+| plan (en) | 0.113 | 0.004 |
+| story (en) | 0.031 | 0.008 |
+| science (en) | 0.004 | 0.000 |
+| lithuanian | 0.412 | 0.126 |
+| **mean** | **0.140** | **0.034** |
+
+Before, a chunk ended at the first 0.35 s pause after 30 s, so every chunk
+ran a little past Whisper's 30 s window, which, with timestamps off, cuts at
+exactly 30.0 s without regard to words and decodes the remainder alone.
+Whole phrases at that point were lost ("and if we cannot fix them by Friday
+we ship without the change…"). Now chunks end before 29 s at the best pause
+on offer (or the quietest moment between words), and each is transcribed
+with the text before it as context. The remaining Lithuanian errors are in
+the first chunk, with no cut involved. Short clips are unchanged; the 36 s
+`long` clip went from 0.121 to under 0.05.
+
+Tried and dropped: pasting a chunk without its final period and letting the
+next chunk decide whether the sentence went on. With a context that ends
+unpunctuated, Whisper stops punctuating the whole next chunk, which is worse
+than an occasional period at a mid-sentence cut.
 
 ## Soak test: 1 hour
 

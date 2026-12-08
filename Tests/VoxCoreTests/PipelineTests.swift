@@ -11,6 +11,7 @@ final class FakeTranscriber: Transcriber, @unchecked Sendable {
     private var _loads = 0
     private var _calls = 0
     private var _inputs: [(count: Int, finite: Bool)] = []
+    private var _contexts: [String] = []
     var script: [Step] = []
     var loadFailures = 0
     var delay: TimeInterval = 0
@@ -19,6 +20,13 @@ final class FakeTranscriber: Transcriber, @unchecked Sendable {
     var loads: Int { lock.withLock { _loads } }
     var calls: Int { lock.withLock { _calls } }
     var inputs: [(count: Int, finite: Bool)] { lock.withLock { _inputs } }
+    /// The context passed with each dictation (not the warm-up).
+    var contexts: [String] { lock.withLock { _contexts } }
+
+    func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval, context: String) throws -> String {
+        lock.withLock { _contexts.append(context) }
+        return try transcribe(samples, timeout: timeout)
+    }
 
     func load() throws {
         try lock.withLock {
@@ -208,6 +216,67 @@ func pipelineLogQuiet() {
         // Every chunk is at least chunkSeconds long except the last.
         let lengths = fake.inputs.dropFirst().map { Double($0.count) / 16_000 }
         #expect(lengths.dropLast().allSatisfy { $0 >= 2.5 }, "lengths: \(lengths)")
+        r.shutdown()
+    }
+
+    /// Speech with no pause long enough to cut at never grows a chunk past
+    /// `maxChunkSeconds` (Whisper's window, scaled down here): it is cut at
+    /// its quietest moment instead, and no audio is lost or doubled.
+    @Test func continuousSpeechIsCutBeforeTheWindowFills() {
+        let fake = FakeTranscriber()
+        var s = Pipeline.Settings()
+        s.minChunkSeconds = 2
+        s.chunkSeconds = 3
+        s.maxChunkSeconds = 4
+        s.quietSearchSeconds = 1
+        let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
+        pipelineLogQuiet()
+        #expect(r.start(timeout: 5))
+        // 0.35 s tones with 0.15 s gaps: shorter than any pause setting.
+        _ = r.run(speechLike(seconds: 13))
+        let lengths = fake.inputs.dropFirst().map { Double($0.count) / 16_000 }
+        #expect(lengths.count >= 3, "lengths: \(lengths)")
+        #expect(lengths.allSatisfy { $0 <= 4.05 }, "lengths: \(lengths)")
+        #expect(lengths.dropLast().allSatisfy { $0 >= 3 }, "lengths: \(lengths)")
+        r.shutdown()
+    }
+
+    /// Each chunk of a dictation is transcribed with the text so far as
+    /// context; a new dictation starts with none.
+    @Test func chunksCarryTheDictationSoFarAsContext() {
+        let fake = FakeTranscriber()
+        fake.script = [.text(""), .text("First part."), .text("second part,"), .text("third part."),
+                       .text("fourth part."), .text("fifth part."), .text("sixth part.")]
+        var s = Pipeline.Settings()
+        s.chunkSeconds = 3
+        let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
+        pipelineLogQuiet()
+        #expect(r.start(timeout: 5))
+        let long = r.run(phrases(seconds: 8))
+        let chunks = fake.contexts.count
+        #expect(chunks >= 2, "contexts: \(fake.contexts)")
+        #expect(fake.contexts.first == "")
+        #expect(fake.contexts.dropFirst().first == "First part.")
+        if chunks >= 3 { #expect(fake.contexts[2] == "First part. second part,") }
+        #expect(long.text?.hasPrefix("First part. second part,") == true, "text: \(long.text ?? "nil")")
+        _ = r.run(speechLike(seconds: 2))
+        #expect(fake.contexts.count == chunks + 1)
+        #expect(fake.contexts.last == "")
+        r.shutdown()
+    }
+
+    /// Words the model repeats from the end of the previous chunk are not
+    /// pasted twice.
+    @Test func wordsRepeatedAcrossACutArePastedOnce() {
+        let fake = FakeTranscriber()
+        fake.script = [.text(""), .text("We will meet on Thursday"), .text("Thursday afternoon in the office.")]
+        var s = Pipeline.Settings()
+        s.chunkSeconds = 3
+        let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
+        pipelineLogQuiet()
+        #expect(r.start(timeout: 5))
+        _ = r.run(phrases(seconds: 5))
+        #expect(r.output.texts.prefix(2) == ["We will meet on Thursday", "afternoon in the office."], "\(r.output.texts)")
         r.shutdown()
     }
 

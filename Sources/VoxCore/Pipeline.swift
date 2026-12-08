@@ -18,13 +18,18 @@ import Foundation
 ///     when none is free is refused (an error cue, logged): the newest
 ///     dictation is the one dropped, before the user speaks it, and nothing
 ///     grows without bound.
-///   - A long recording is split into chunks while the key is held: after
-///     `chunkSeconds`, at the next pause, it carries on in the next free
-///     buffer and the finished chunk is transcribed and pasted while the
-///     user keeps talking. A failure then costs one chunk, not the whole
-///     dictation, and releasing the key only waits for the last chunk. A
-///     chunk that fills its buffer (`maxRecordSeconds`) without a pause is
-///     split there; only when no buffer is free is the recording ended.
+///   - A long recording is split into chunks while the key is held: it
+///     carries on in the next free buffer and the finished chunk is
+///     transcribed and pasted while the user keeps talking. A failure then
+///     costs one chunk, not the whole dictation, and releasing the key only
+///     waits for the last chunk. Chunks stay inside Whisper's 30 s window
+///     (`maxChunkSeconds`) and are cut at the best pause on offer: a
+///     sentence-length one after `minChunkSeconds`, any after
+///     `chunkSeconds`, else the quietest moment of the last
+///     `quietSearchSeconds`. Each chunk is transcribed with the end of the
+///     previous one as context, so a sentence carries on across the cut.
+///     When no buffer is free, the chunk keeps growing; only when its
+///     buffer (`maxRecordSeconds`) is full is the recording ended.
 ///   - A failed transcription is retried, the last time on a reloaded
 ///     model; a failed paste is retried once.
 ///   - Dictated audio and text live only in memory and are never written
@@ -36,14 +41,29 @@ import Foundation
 public final class Pipeline: @unchecked Sendable {
     public struct Settings {
         public var maxRecordSeconds: Int = 1200
-        /// Once a chunk is this long, it is ended at the next pause.
-        public var chunkSeconds: Double = 30
-        /// Quiet needed to count as a pause; half that once a chunk is
-        /// twice `chunkSeconds`.
-        public var pauseSeconds: Double = 0.35
+        /// Once a chunk is this long, it is ended at a sentence-length
+        /// pause (`sentencePauseSeconds`).
+        public var minChunkSeconds: Double = 18
+        /// Once a chunk is this long, it is ended at any pause
+        /// (`pauseSeconds`).
+        public var chunkSeconds: Double = 26
+        /// A chunk never grows past this while a buffer is free. Whisper
+        /// hears 30 s at a time and, with timestamps off, cuts longer audio
+        /// at exactly 30 s, often mid-word, and decodes the rest without
+        /// context; words at that cut were lost. Here the chunk is cut at
+        /// the quietest moment of its last `quietSearchSeconds` instead.
+        public var maxChunkSeconds: Double = 29
+        public var quietSearchSeconds: Double = 2.5
+        /// Quiet that counts as the end of a sentence.
+        public var sentencePauseSeconds: Double = 0.6
+        /// Quiet that counts as a pause between words.
+        public var pauseSeconds: Double = 0.25
         /// How much of the pause is repeated at the start of the next chunk,
         /// so the model never starts mid-sound.
         public var overlapSeconds: Double = 0.2
+        /// At most this much of the previous chunk's text is given to the
+        /// model as context for the next one, within one dictation.
+        public var contextChars: Int = 220
         /// Delay before the one retry of a failed paste.
         public var pasteRetryDelay: TimeInterval = 0.4
         public var queueDepth: Int = 2
@@ -104,6 +124,8 @@ public final class Pipeline: @unchecked Sendable {
         /// the next chunk when the recording rolls over.
         var spill: [Float] = []
         var pause = Speech.PauseDetector()
+        /// The chunk before this one in the same dictation.
+        var follows: Int?
         init(id: Int, buffer: SampleBuffer, resampler: Resampler) {
             self.id = id
             self.buffer = buffer
@@ -122,6 +144,8 @@ public final class Pipeline: @unchecked Sendable {
         let id: Int
         let buffer: SampleBuffer
         let released: DispatchTime
+        /// The chunk before this one in the same dictation, if any.
+        var follows: Int? = nil
     }
 
     private let jobsLock = NSCondition()
@@ -132,6 +156,8 @@ public final class Pipeline: @unchecked Sendable {
     private var inFlightSamples = 0       // guarded by jobsLock
     private var unreported = 0            // guarded by jobsLock: enqueued, not yet reported
     private var consecutiveFailures = 0   // worker only
+    /// The last chunk's id and text, for the chunk that follows it.
+    private var carry: (id: Int, text: String)?  // worker only
     private let workerDone = DispatchSemaphore(value: 0)
 
     public init(source: AudioSource, transcriber: Transcriber, output: TextOutput, chimes: ChimePlayer, settings: Settings = Settings()) {
@@ -276,13 +302,21 @@ public final class Pipeline: @unchecked Sendable {
                 }
                 return
             }
+            // When no buffer is free, rollOver fails and the chunk keeps
+            // growing; the next tick tries again.
+            let set = self.settings
             let seconds = Double(s.buffer.count) / Double(Speech.rate)
-            guard seconds >= self.settings.chunkSeconds else { return }
-            let needed = seconds >= self.settings.chunkSeconds * 2 ? self.settings.pauseSeconds / 2 : self.settings.pauseSeconds
+            let start = min(set.minChunkSeconds, set.chunkSeconds)
+            guard seconds >= start else { return }
+            if seconds >= max(set.maxChunkSeconds, set.chunkSeconds) {
+                let cut = Speech.quietestPoint(s.buffer.samples, within: Int(set.quietSearchSeconds * Double(Speech.rate)))
+                _ = self.rollOver(s, cut: cut, overlap: 0, reason: "longest")
+                return
+            }
+            let needed = seconds >= set.chunkSeconds ? set.pauseSeconds : set.sentencePauseSeconds
             if s.pause.quietSeconds >= needed {
-                // No free buffer: keep recording into this one and try again
-                // at the next pause.
-                _ = self.rollOver(s, overlap: Int(self.settings.overlapSeconds * Double(Speech.rate)), reason: "pause")
+                _ = self.rollOver(s, overlap: Int(set.overlapSeconds * Double(Speech.rate)),
+                                  reason: needed == set.pauseSeconds ? "pause" : "sentence")
             }
         }
         s.drainTimer = timer
@@ -311,19 +345,22 @@ public final class Pipeline: @unchecked Sendable {
         }
     }
 
-    /// The key is still held: hand the current buffer to the worker as one
-    /// chunk and keep recording into a fresh one, without stopping the
-    /// microphone or resetting the resampler. The last `overlap` samples are
-    /// repeated at the start of the new chunk. Returns false when no buffer
-    /// is free.
-    private func rollOver(_ s: Session, overlap: Int, reason: String) -> Bool {
+    /// The key is still held: hand the current buffer, up to `cut` (default:
+    /// all of it), to the worker as one chunk and keep recording into a
+    /// fresh one, without stopping the microphone or resetting the
+    /// resampler. The new chunk opens with the `overlap` samples before the
+    /// cut and everything after it. Returns false when no buffer is free.
+    private func rollOver(_ s: Session, cut: Int? = nil, overlap: Int, reason: String) -> Bool {
         guard session === s, let buffer = pool.take() else { return false }
         let next = Session(id: nextID, buffer: buffer, resampler: s.resampler)
         nextID += 1
-        let tail = min(overlap, s.buffer.count)
-        if tail > 0 {
-            _ = buffer.append(UnsafeBufferPointer(rebasing: s.buffer.samples[(s.buffer.count - tail)...]))
+        next.follows = s.id
+        let end = min(cut ?? s.buffer.count, s.buffer.count)
+        let from = end - min(overlap, end)
+        if from < s.buffer.count {
+            _ = buffer.append(UnsafeBufferPointer(rebasing: s.buffer.samples[from...]))
         }
+        s.buffer.truncate(to: end)
         s.spill.withUnsafeBufferPointer { _ = buffer.append($0) }
         s.spill.removeAll()
         next.pause = s.pause
@@ -333,7 +370,7 @@ public final class Pipeline: @unchecked Sendable {
         session = next
         log.info("recording_continued", ["id": s.id, "next": next.id, "reason": reason,
                                          "seconds": Double(s.buffer.count) / Double(Speech.rate)])
-        enqueue(Job(id: s.id, buffer: s.buffer, released: .now()))
+        enqueue(Job(id: s.id, buffer: s.buffer, released: .now(), follows: s.follows))
         return true
     }
 
@@ -353,7 +390,7 @@ public final class Pipeline: @unchecked Sendable {
         }
         log.debug("recording_finished", ["id": s.id, "reason": reason,
                                          "seconds": Double(s.buffer.count) / Double(Speech.rate)])
-        enqueue(Job(id: s.id, buffer: s.buffer, released: released))
+        enqueue(Job(id: s.id, buffer: s.buffer, released: released, follows: s.follows))
     }
 
     private func enqueue(_ job: Job) {
@@ -442,6 +479,10 @@ public final class Pipeline: @unchecked Sendable {
 
     private func process(_ job: Job) {
         defer { pool.give(job.buffer) }
+        // Context only flows from the chunk right before, and only if it was
+        // heard; a chunk that is skipped or fails breaks the chain.
+        let previous = job.follows != nil && carry?.id == job.follows ? carry?.text ?? "" : ""
+        carry = nil
         let all = UnsafeMutableBufferPointer(mutating: job.buffer.samples)
         let audioSeconds = Double(all.count) / Double(Speech.rate)
         var report = Report(id: job.id, outcome: .noSpeech, audioSeconds: audioSeconds)
@@ -475,13 +516,23 @@ public final class Pipeline: @unchecked Sendable {
         if !isModelReady { loadModel() }
         let timeout = max(20, Double(speech.count) / Double(Speech.rate) * 3 + 10)
         let t0 = DispatchTime.now()
-        var text: String?
+        var result: String?
         // What was said exists only in this buffer, so a model error is not
         // the end of it: retry, and the second failure in a row reloads the
         // model so the last attempt runs on a fresh one.
+        let speechSeconds = Double(speech.count) / Double(Speech.rate)
+        var context = Seam.context(previous, maxChars: settings.contextChars)
         for attempt in 1...3 {
             do {
-                text = try transcriber.transcribe(speech, timeout: timeout)
+                var t = try transcriber.transcribe(speech, timeout: timeout, context: context)
+                if !context.isEmpty, WhisperEngine.looksDegenerate(t, seconds: speechSeconds) {
+                    // Context can tip the decoder into a loop; this chunk
+                    // then stands alone.
+                    log.info("context_dropped", ["id": job.id])
+                    context = ""
+                    t = try transcriber.transcribe(speech, timeout: timeout, context: "")
+                }
+                result = t
                 consecutiveFailures = 0
                 break
             } catch {
@@ -500,18 +551,23 @@ public final class Pipeline: @unchecked Sendable {
                 if stoppingNow { break }
             }
         }
-        guard let text else {
+        guard let heard = result else {
             report.inference = Self.seconds(since: t0)
             chimes.play(.error)
             finishReport(report)
             return
         }
         report.inference = Self.seconds(since: t0)
+        let text = Seam.dropRepeat(previous: previous, next: heard)
         guard !text.isEmpty else {
             report.outcome = .noSpeech
             finishReport(report)
             return
         }
+        // Context for the next chunk. It keeps Whisper's punctuation: a
+        // context without a final period makes Whisper drop punctuation
+        // from the whole next chunk.
+        carry = (job.id, previous.isEmpty ? text : previous + " " + text)
 
         outputQueue.async {
             for attempt in 1...2 {

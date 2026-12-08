@@ -141,6 +141,27 @@ func tempDir() -> URL {
                 == "Hello (and this is a long parenthetical remark that is speech) end")
     }
 
+    @Test func seamContextIsTheEndOfTheTextOnAWordBoundary() {
+        #expect(Seam.context("Short text.", maxChars: 50) == "Short text.")
+        #expect(Seam.context("anything", maxChars: 0) == "")
+        let long = "One sentence here. Another one follows and it keeps on going for a while"
+        let c = Seam.context(long, maxChars: 40)
+        #expect(c.count <= 40)
+        #expect(long.hasSuffix(c))
+        #expect(c.first?.isUppercase == true || long.contains(" " + c), "context: \(c)")
+        // A sentence start in reach is preferred.
+        #expect(Seam.context("xx yy. Zed is here and more", maxChars: 26) == "Zed is here and more")
+    }
+
+    @Test func seamDropsOnlyRealRepeats() {
+        #expect(Seam.dropRepeat(previous: "meet on Thursday", next: "Thursday afternoon.") == "afternoon.")
+        #expect(Seam.dropRepeat(previous: "the design review.", next: "Design review is at noon") == "is at noon")
+        // Short single words may be said twice on purpose.
+        #expect(Seam.dropRepeat(previous: "I think that", next: "that is fine") == "that is fine")
+        #expect(Seam.dropRepeat(previous: "", next: "hello there") == "hello there")
+        #expect(Seam.dropRepeat(previous: "hello there", next: "general Kenobi") == "general Kenobi")
+    }
+
     @Test func degenerateOutputIsDetected() {
         #expect(WhisperEngine.looksDegenerate(String(repeating: "Please schedule the review. ", count: 4), seconds: 4))
         #expect(WhisperEngine.looksDegenerate(String(repeating: "the ", count: 40), seconds: 3))
@@ -156,6 +177,26 @@ func tempDir() -> URL {
         #expect(b.isFull)
         b.reset()
         #expect(b.count == 0)
+    }
+
+    @Test func truncateKeepsTheStart() {
+        let b = SampleBuffer(capacity: 8)
+        b.append([1, 2, 3, 4, 5])
+        b.truncate(to: 3)
+        #expect(Array(b.samples) == [1, 2, 3])
+        b.truncate(to: 10)
+        #expect(b.count == 3)
+    }
+
+    @Test func quietestPointFallsInTheGapBetweenWords() {
+        // 3 s of tone with a 60 ms near-silent gap at 2.2 s.
+        var s = (0..<48_000).map { Float(sin(Double($0) * 0.2) * 0.3) }
+        for i in 35_200..<36_160 { s[i] *= 0.01 }
+        let p = s.withUnsafeBufferPointer { Speech.quietestPoint($0, within: 16_000 * 2) }
+        #expect((35_200..<36_160).contains(p), "point: \(p)")
+        // Shorter than the search window: searches all of it.
+        let q = s.withUnsafeBufferPointer { Speech.quietestPoint(UnsafeBufferPointer(rebasing: $0[0..<40_000]), within: 160_000) }
+        #expect((35_200..<36_160).contains(q), "point: \(q)")
     }
 
     @Test func poolIsFixedSize() {

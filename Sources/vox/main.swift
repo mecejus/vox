@@ -9,7 +9,7 @@ usage: vox [command] [options]
 
 commands:
   run                    run the dictation service (the default)
-  transcribe FILE.wav..  transcribe files through the full pipeline and print the text
+  transcribe FILE.wav..  transcribe files through the full pipeline and print the text (--speed X, default 8)
   bench FILE.wav..       end-of-speech to text latency, real-time playback (--runs N, --csv PATH)
   soak                   long-running stability test (--minutes N, --corpus DIR, --csv PATH, --speed X)
   mic-test               record a few seconds from the microphone and transcribe (--seconds N)
@@ -152,7 +152,9 @@ case "run":
 
 case "transcribe":
     let wavs = loadWAVs(args.files)
-    let runner = startRunner(speed: .infinity)
+    // Played faster than real time, but not so fast that a long file
+    // overruns the ring and loses audio.
+    let runner = startRunner(speed: Double(args.options["speed"] ?? "8") ?? 8)
     for (name, wav) in wavs {
         let r = runner.run(wav)
         if args.files.count > 1 { print("\(name): ", terminator: "") }

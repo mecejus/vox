@@ -41,15 +41,19 @@ public final class OfflineRunner {
         public var report: Pipeline.Report?
     }
 
-    /// Dictates one file and waits for its result.
+    /// Dictates one file and waits for its result. A recording long enough
+    /// to be split into chunks yields their texts joined in order, and the
+    /// report of the last chunk.
     public func run(_ wav: WAV, timeout: TimeInterval = 300) -> Result {
         let before = output.texts.count
         source.load(wav)
         guard pipeline.runFile(source) else { return Result() }
-        guard reports.wait(timeout: .now() + timeout) == .success else { return Result() }
+        guard pipeline.waitUntilIdle(timeout: timeout) else { return Result() }
+        // Every report has been signalled; consume them all.
+        while reports.wait(timeout: .now()) == .success {}
         let r = lock.locked { last }
         let texts = output.texts
-        let text: String? = texts.count > before ? texts.last : nil
+        let text: String? = texts.count > before ? texts[before...].joined(separator: " ") : nil
         return Result(text: text, report: r)
     }
 

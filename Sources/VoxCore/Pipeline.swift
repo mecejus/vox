@@ -130,6 +130,7 @@ public final class Pipeline: @unchecked Sendable {
     private var worker: Thread?
     private var modelReady = false        // guarded by jobsLock
     private var inFlightSamples = 0       // guarded by jobsLock
+    private var unreported = 0            // guarded by jobsLock: enqueued, not yet reported
     private var consecutiveFailures = 0   // worker only
     private let workerDone = DispatchSemaphore(value: 0)
 
@@ -359,6 +360,7 @@ public final class Pipeline: @unchecked Sendable {
         jobsLock.lock()
         // Cannot exceed the pool: every job owns one of its buffers.
         jobs.append(job)
+        unreported += 1
         jobsLock.signal()
         jobsLock.unlock()
     }
@@ -541,6 +543,25 @@ public final class Pipeline: @unchecked Sendable {
         if let i = r.inference { f["inference_ms"] = Int(i * 1000) }
         log.info("dictation", f)
         onReport?(r)
+        jobsLock.lock()
+        unreported -= 1
+        jobsLock.unlock()
+    }
+
+    /// Waits until no recording is in progress and every chunk handed to the
+    /// worker has been reported. For tools and tests.
+    @discardableResult
+    public func waitUntilIdle(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let recording = state.sync { session != nil }
+            jobsLock.lock()
+            let busy = unreported
+            jobsLock.unlock()
+            if !recording && busy == 0 { return true }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return false
     }
 
     static func seconds(since t: DispatchTime) -> Double {

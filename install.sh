@@ -101,6 +101,13 @@ fi
 
 # Stop the running copy before replacing the binary.
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# bootout returns before the old process has exited (it finishes queued
+# dictations first); bootstrapping while it is still there fails with
+# "Input/output error". Wait for it, up to two minutes.
+i=0
+while launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 && [ $i -lt 240 ]; do
+  sleep 0.5; i=$((i + 1))
+done
 
 REGRANT=0
 if [ -f "$BIN" ] && ! codesign -dv "$BIN" 2>&1 | grep -q "Authority=$SIGN_IDENTITY"; then

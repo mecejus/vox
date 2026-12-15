@@ -25,7 +25,7 @@ public struct Config: Codable, Equatable, Sendable {
     public var fastDecode: Bool = false
 
     /// Length of one recording chunk. Holding the key longer carries on into
-    /// the next chunk, which is pasted after this one.
+    /// the next chunk; the whole dictation is pasted together on release.
     public var maxRecordSeconds: Int = 1200
 
     /// Finished recordings that may wait for transcription while another is

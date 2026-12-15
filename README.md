@@ -128,7 +128,7 @@ what vox does about each:
 | A hung audio driver freezing the hotkey | Every CoreAudio call has a timeout and runs off the hotkey path. A hung unit is disarmed at once and released when the call returns |
 | Glitches or pauses on the real-time audio thread | A C callback that only copies into a lock-free ring. No allocation, lock or language runtime on that thread |
 | Background CPU and wakeups while idle | Nothing runs between dictations: no output stream, no polling |
-| Losing a long dictation | Split at pauses into chunks of under 30 s, each pasted as you go, so one failure costs at most one chunk. A failed transcription is retried, the last time on a reloaded model, and a failed paste is retried. A paste nothing reads (no text field focused) stays on the clipboard for Cmd+V. A restart waits for queued audio to finish transcribing |
+| Losing a long dictation | Split at pauses into chunks of under 30 s, each transcribed as you go, so one failure costs at most one chunk; everything is pasted once, when you let go. A failed transcription is retried, the last time on a reloaded model, and if it still fails `[…]` marks the gap. A failed paste is retried, then left on the clipboard. A paste nothing reads (no text field focused) stays on the clipboard for Cmd+V. A restart waits for queued audio to finish transcribing |
 | Keeping what you said | Nothing is: audio and text never touch the disk, and the log has only timings and lengths. The dictation is on the clipboard only for the moment of the paste, marked transient and concealed so clipboard managers that honour that skip it |
 | Crash or restart loops on startup errors | A missing model, denied microphone and similar problems are logged and retried. Exiting is a last resort, and launchd restarts the process |
 | Logs filling the disk | Logs rotate at a fixed size. Dictated text is never logged |
@@ -161,13 +161,13 @@ CoreAudio IO thread ─▶ C callback ─▶ lock-free ring (4 s)
                                                │ on release
                                 worker thread: sanitize → trim silence → whisper (deadline)
                                                │ in order
-                                output queue: paste (pasteboard saved and restored)
+                                output queue: one paste (pasteboard saved and restored)
 ```
 
 Every queue and buffer is fixed-size:
 - The ring drops samples and counts them if the drain falls 4 s behind.
 - The buffer pool refuses new presses when full.
-- Long dictations are split into chunks of 18–29 s while you keep talking, so letting go only waits for the last few seconds. A chunk ends at a sentence-length pause if one comes after 18 s, at any short pause after 26 s, and otherwise at the quietest moment between words before 29 s, so it always fits Whisper's 30 s window (longer audio would be cut blindly at 30 s, often mid-word). Each chunk is transcribed with the text before it as context, so a sentence carries on across the cut, and a word the model repeats at the join is pasted once. A new dictation starts without context. The recording stops only if every buffer is busy.
+- Long dictations are split into chunks of 18–29 s while you keep talking, so letting go only waits for the last few seconds. Their text is held in memory and pasted in one go on release. A chunk ends at a sentence-length pause if one comes after 18 s, at any short pause after 26 s, and otherwise at the quietest moment between words before 29 s, so it always fits Whisper's 30 s window (longer audio would be cut blindly at 30 s, often mid-word). Each chunk is transcribed with the text before it as context, so a sentence carries on across the cut, and a word the model repeats at the join is pasted once. A new dictation starts without context. The recording stops only if every buffer is busy.
 - Log records beyond 2048 pending are dropped and counted.
 
 ## Development

@@ -88,15 +88,7 @@ struct IntegrationTests {
         let r = OfflineRunner(transcriber: Fixture.engine(), settings: s, speed: 4)
         #expect(r.start(timeout: 120))
         _ = r.run(wav)
-        let deadline = Date().addingTimeInterval(60)
-        var settled = 0
-        while Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.5)
-            let n = r.output.texts.count
-            if n >= 2, n == settled { break }
-            settled = n
-        }
-        #expect(r.output.texts.count >= 2, "chunks: \(r.output.texts)")
+        #expect(r.output.texts.count == 1, "pastes: \(r.output.texts)")
         let heard = r.output.texts.joined(separator: " ")
         #expect(WER.rate(reference: script.joined(separator: " "), hypothesis: heard) < 0.2, "heard: \(heard)")
         r.shutdown()

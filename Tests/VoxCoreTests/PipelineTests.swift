@@ -179,7 +179,7 @@ func pipelineLogQuiet() {
     }
 
     /// Holding the key past `maxRecordSeconds` rolls into the next buffer:
-    /// every chunk is transcribed and delivered, in order, nothing dropped.
+    /// every chunk is transcribed, nothing dropped, and pasted as one text.
     @Test func longRecordingRollsOverIntoChunks() {
         let fake = FakeTranscriber()
         var s = Pipeline.Settings()
@@ -189,17 +189,15 @@ func pipelineLogQuiet() {
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
         _ = r.run(speechLike(seconds: 3.5))
-        let deadline = Date().addingTimeInterval(5)
-        while r.output.texts.count < 4, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        #expect(r.output.texts.count == 4)
+        #expect(r.output.texts == ["dictation 2 dictation 3 dictation 4 dictation 5"])
         let audio = fake.inputs.dropFirst().map(\.count).reduce(0, +)
         #expect(audio > Int(2.9 * 16_000))
         r.shutdown()
     }
 
     /// A long dictation is cut into chunks at pauses once a chunk is past
-    /// `chunkSeconds`; each is delivered, in order, and no cut lands in a
-    /// phrase.
+    /// `chunkSeconds`, no cut lands in a phrase, and the chunks are pasted
+    /// together, in order.
     @Test func longDictationIsSplitAtPauses() {
         let fake = FakeTranscriber()
         var s = Pipeline.Settings()
@@ -208,10 +206,8 @@ func pipelineLogQuiet() {
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
         _ = r.run(phrases(seconds: 12))
-        let deadline = Date().addingTimeInterval(5)
-        while r.output.texts.count < 3, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        Thread.sleep(forTimeInterval: 0.3)
-        let chunks = r.output.texts.count
+        let chunks = fake.contexts.count
+        #expect(r.output.texts == [(0..<chunks).map { "dictation \($0 + 2)" }.joined(separator: " ")])
         #expect((3...5).contains(chunks), "chunks: \(chunks)")
         // Every chunk is at least chunkSeconds long except the last.
         let lengths = fake.inputs.dropFirst().map { Double($0.count) / 16_000 }
@@ -276,7 +272,46 @@ func pipelineLogQuiet() {
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
         _ = r.run(phrases(seconds: 5))
-        #expect(r.output.texts.prefix(2) == ["We will meet on Thursday", "afternoon in the office."], "\(r.output.texts)")
+        #expect(r.output.texts == ["We will meet on Thursday afternoon in the office."], "\(r.output.texts)")
+        r.shutdown()
+    }
+
+    /// Chunks are transcribed while the key is held, but nothing is pasted
+    /// until it is released; then everything is, once.
+    @Test func nothingIsPastedUntilTheKeyIsReleased() {
+        let fake = FakeTranscriber()
+        var s = Pipeline.Settings()
+        s.chunkSeconds = 3
+        let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
+        pipelineLogQuiet()
+        #expect(r.start(timeout: 5))
+        r.source.load(phrases(seconds: 12))
+        r.pipeline.press()
+        #expect(r.pipeline.isRecording)
+        r.source.waitUntilFed()
+        Thread.sleep(forTimeInterval: 0.3)
+        #expect(fake.contexts.count >= 2) // chunks already transcribed
+        #expect(r.output.texts.isEmpty)
+        r.pipeline.release()
+        #expect(r.pipeline.waitUntilIdle(timeout: 5))
+        #expect(r.output.texts.count == 1)
+        r.shutdown()
+    }
+
+    /// A chunk that fails every attempt leaves a visible gap; the rest of
+    /// the dictation is still pasted.
+    @Test func failedChunkLeavesAGapNotALostDictation() {
+        let fake = FakeTranscriber()
+        let e = TranscribeError.inferenceFailed(-6)
+        fake.script = [.text(""), .fail(e), .fail(e), .text(""), .fail(e), .text("the end.")]
+        var s = Pipeline.Settings()
+        s.chunkSeconds = 3
+        let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
+        pipelineLogQuiet()
+        #expect(r.start(timeout: 5))
+        #expect(r.run(phrases(seconds: 5)).text == "[…] the end.")
+        // Nothing of it leaks into the next dictation.
+        #expect(r.run(speechLike(seconds: 1)).text?.hasPrefix("dictation") == true)
         r.shutdown()
     }
 
@@ -303,10 +338,7 @@ func pipelineLogQuiet() {
         let r = makeRunner(fake, s)
         #expect(r.start(timeout: 5))
         _ = r.run(speechLike(seconds: 4))
-        let deadline = Date().addingTimeInterval(6)
-        while r.output.texts.count < 2, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        Thread.sleep(forTimeInterval: 0.3)
-        #expect(r.output.texts.count == 2)
+        #expect(r.output.texts == ["dictation 2 dictation 3"])
         r.shutdown()
     }
 
@@ -440,6 +472,7 @@ func pipelineLogQuiet() {
             r.shutdown()
             return
         }
+        #expect(r.output.keptTexts.count == 1) // left on the clipboard
         #expect(r.run(speechLike(seconds: 1)).text != nil)
         r.shutdown()
     }

@@ -20,9 +20,11 @@ import Foundation
 ///     grows without bound.
 ///   - A long recording is split into chunks while the key is held: it
 ///     carries on in the next free buffer and the finished chunk is
-///     transcribed and pasted while the user keeps talking. A failure then
-///     costs one chunk, not the whole dictation, and releasing the key only
-///     waits for the last chunk. Chunks stay inside Whisper's 30 s window
+///     transcribed while the user keeps talking. Its text is held, and the
+///     whole dictation is pasted once, after the key is released. A failure
+///     then costs one chunk, not the whole dictation (`gapMarker` shows
+///     where), and releasing the key only waits for the last chunk. Chunks
+///     stay inside Whisper's 30 s window
 ///     (`maxChunkSeconds`) and are cut at the best pause on offer: a
 ///     sentence-length one after `minChunkSeconds`, any after
 ///     `chunkSeconds`, else the quietest moment of the last
@@ -31,7 +33,8 @@ import Foundation
 ///     When no buffer is free, the chunk keeps growing; only when its
 ///     buffer (`maxRecordSeconds`) is full is the recording ended.
 ///   - A failed transcription is retried, the last time on a reloaded
-///     model; a failed paste is retried once.
+///     model; a failed paste is retried once, and if that fails too the
+///     text is left on the clipboard.
 ///   - Dictated audio and text live only in memory and are never written
 ///     anywhere but the pasteboard, for the paste itself.
 ///   - The ring between the audio thread and the drain holds seconds of
@@ -64,6 +67,9 @@ public final class Pipeline: @unchecked Sendable {
         /// At most this much of the previous chunk's text is given to the
         /// model as context for the next one, within one dictation.
         public var contextChars: Int = 220
+        /// Stands in for a chunk that could not be transcribed, so a gap in
+        /// a long dictation is visible rather than silent.
+        public var gapMarker: String = "[…]"
         /// Delay before the one retry of a failed paste.
         public var pasteRetryDelay: TimeInterval = 0.4
         public var queueDepth: Int = 2
@@ -146,6 +152,25 @@ public final class Pipeline: @unchecked Sendable {
         let released: DispatchTime
         /// The chunk before this one in the same dictation, if any.
         var follows: Int? = nil
+        /// The key was released: this chunk completes its dictation.
+        let last: Bool
+    }
+
+    /// What one chunk came to.
+    private struct Chunk {
+        var outcome: Outcome
+        var text = ""
+        var inference: Double?
+    }
+
+    /// The chunks of the dictation being transcribed, held until its last
+    /// one is done. Every recording ends in exactly one `last` job.
+    private struct Dictation {
+        var parts: [String] = []
+        var heardAny = false
+        var audioSeconds = 0.0
+        var inference: Double?
+        var failure: Outcome?
     }
 
     private let jobsLock = NSCondition()
@@ -158,6 +183,7 @@ public final class Pipeline: @unchecked Sendable {
     private var consecutiveFailures = 0   // worker only
     /// The last chunk's id and text, for the chunk that follows it.
     private var carry: (id: Int, text: String)?  // worker only
+    private var dictation = Dictation()  // worker only
     private let workerDone = DispatchSemaphore(value: 0)
 
     public init(source: AudioSource, transcriber: Transcriber, output: TextOutput, chimes: ChimePlayer, settings: Settings = Settings()) {
@@ -370,7 +396,7 @@ public final class Pipeline: @unchecked Sendable {
         session = next
         log.info("recording_continued", ["id": s.id, "next": next.id, "reason": reason,
                                          "seconds": Double(s.buffer.count) / Double(Speech.rate)])
-        enqueue(Job(id: s.id, buffer: s.buffer, released: .now(), follows: s.follows))
+        enqueue(Job(id: s.id, buffer: s.buffer, released: .now(), follows: s.follows, last: false))
         return true
     }
 
@@ -390,7 +416,7 @@ public final class Pipeline: @unchecked Sendable {
         }
         log.debug("recording_finished", ["id": s.id, "reason": reason,
                                          "seconds": Double(s.buffer.count) / Double(Speech.rate)])
-        enqueue(Job(id: s.id, buffer: s.buffer, released: released, follows: s.follows))
+        enqueue(Job(id: s.id, buffer: s.buffer, released: released, follows: s.follows, last: true))
     }
 
     private func enqueue(_ job: Job) {
@@ -477,15 +503,47 @@ public final class Pipeline: @unchecked Sendable {
         log.info("model_warm", ["ms": Self.ms(since: started)])
     }
 
+    /// Transcribes one chunk and adds it to its dictation; the last chunk
+    /// sends the whole dictation to the output.
     private func process(_ job: Job) {
-        defer { pool.give(job.buffer) }
+        let audioSeconds = Double(job.buffer.count) / Double(Speech.rate)
+        let chunk = transcribe(job)
+        pool.give(job.buffer)
+
+        dictation.audioSeconds += audioSeconds
+        if let i = chunk.inference { dictation.inference = (dictation.inference ?? 0) + i }
+        if case .failed = chunk.outcome {
+            dictation.failure = chunk.outcome
+            dictation.parts.append(settings.gapMarker)
+        } else if !chunk.text.isEmpty {
+            dictation.heardAny = true
+            dictation.parts.append(chunk.text)
+        }
+        guard job.last else {
+            log.info("chunk_held", ["id": job.id, "audio_s": audioSeconds, "chars": chunk.text.count])
+            jobDone()
+            return
+        }
+
+        let whole = dictation
+        dictation = Dictation()
+        var report = Report(id: job.id, outcome: whole.failure ?? chunk.outcome, audioSeconds: whole.audioSeconds)
+        report.inference = whole.inference
+        if whole.failure != nil { chimes.play(.error) }
+        guard whole.heardAny else {
+            finishReport(report)
+            return
+        }
+        if whole.failure != nil { log.warn("dictation_has_gap", ["id": job.id]) }
+        deliver(whole.parts.joined(separator: " "), report, released: job.released)
+    }
+
+    private func transcribe(_ job: Job) -> Chunk {
         // Context only flows from the chunk right before, and only if it was
         // heard; a chunk that is skipped or fails breaks the chain.
         let previous = job.follows != nil && carry?.id == job.follows ? carry?.text ?? "" : ""
         carry = nil
         let all = UnsafeMutableBufferPointer(mutating: job.buffer.samples)
-        let audioSeconds = Double(all.count) / Double(Speech.rate)
-        var report = Report(id: job.id, outcome: .noSpeech, audioSeconds: audioSeconds)
 
         let fixed = Speech.sanitize(all)
         if fixed > 0 { log.warn("audio_samples_repaired", ["id": job.id, "count": fixed]) }
@@ -497,26 +555,21 @@ public final class Pipeline: @unchecked Sendable {
             log.warn("audio_all_silent", ["id": job.id, "hint": "microphone muted or access revoked?"])
         }
         if Double(all.count) / Double(Speech.rate) < settings.minSpeechSeconds {
-            report.outcome = .tooShort
-            finishReport(report)
-            return
+            return Chunk(outcome: .tooShort)
         }
         if analysis.speech.isEmpty {
-            report.outcome = .noSpeech
-            finishReport(report)
-            return
+            return Chunk(outcome: .noSpeech)
         }
         let speech = UnsafeBufferPointer(rebasing: UnsafeBufferPointer(all)[analysis.speech])
         if Double(speech.count) / Double(Speech.rate) < settings.minSpeechSeconds {
-            report.outcome = .tooShort
-            finishReport(report)
-            return
+            return Chunk(outcome: .tooShort)
         }
 
         if !isModelReady { loadModel() }
         let timeout = max(20, Double(speech.count) / Double(Speech.rate) * 3 + 10)
         let t0 = DispatchTime.now()
         var result: String?
+        var failure = Outcome.noSpeech
         // What was said exists only in this buffer, so a model error is not
         // the end of it: retry, and the second failure in a row reloads the
         // model so the last attempt runs on a fresh one.
@@ -537,7 +590,7 @@ public final class Pipeline: @unchecked Sendable {
                 break
             } catch {
                 consecutiveFailures += 1
-                report.outcome = .failed(String(describing: error))
+                failure = .failed(String(describing: error))
                 log.error("transcription_failed", ["id": job.id, "error": error, "attempt": attempt,
                                                    "consecutive": consecutiveFailures])
                 if consecutiveFailures >= settings.reloadAfterFailures {
@@ -552,37 +605,37 @@ public final class Pipeline: @unchecked Sendable {
             }
         }
         guard let heard = result else {
-            report.inference = Self.seconds(since: t0)
-            chimes.play(.error)
-            finishReport(report)
-            return
+            return Chunk(outcome: failure, inference: Self.seconds(since: t0))
         }
-        report.inference = Self.seconds(since: t0)
+        let inference = Self.seconds(since: t0)
         let text = Seam.dropRepeat(previous: previous, next: heard)
-        guard !text.isEmpty else {
-            report.outcome = .noSpeech
-            finishReport(report)
-            return
-        }
+        guard !text.isEmpty else { return Chunk(outcome: .noSpeech, inference: inference) }
         // Context for the next chunk. It keeps Whisper's punctuation: a
         // context without a final period makes Whisper drop punctuation
         // from the whole next chunk.
         carry = (job.id, previous.isEmpty ? text : previous + " " + text)
+        return Chunk(outcome: .delivered(chars: text.count), text: text, inference: inference)
+    }
 
+    private func deliver(_ text: String, _ pending: Report, released: DispatchTime) {
         outputQueue.async {
+            var report = pending
             for attempt in 1...2 {
                 do {
                     let at = try self.output.deliver(text)
                     report.outcome = .delivered(chars: text.count)
-                    report.latency = Double(at.uptimeNanoseconds &- job.released.uptimeNanoseconds) / 1e9
+                    report.latency = Double(at.uptimeNanoseconds &- released.uptimeNanoseconds) / 1e9
                     break
                 } catch {
                     report.outcome = .failed(String(describing: error))
-                    log.error("output_failed", ["id": job.id, "error": error, "attempt": attempt])
+                    log.error("output_failed", ["id": report.id, "error": error, "attempt": attempt])
                     if attempt == 1 { Thread.sleep(forTimeInterval: self.settings.pasteRetryDelay) }
                 }
             }
-            if case .failed = report.outcome { self.chimes.play(.error) }
+            if case .failed = report.outcome {
+                self.output.keep(text)
+                self.chimes.play(.error)
+            }
             self.finishReport(report)
         }
     }
@@ -599,6 +652,10 @@ public final class Pipeline: @unchecked Sendable {
         if let i = r.inference { f["inference_ms"] = Int(i * 1000) }
         log.info("dictation", f)
         onReport?(r)
+        jobDone()
+    }
+
+    private func jobDone() {
         jobsLock.lock()
         unreported -= 1
         jobsLock.unlock()

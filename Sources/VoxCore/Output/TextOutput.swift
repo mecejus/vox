@@ -7,6 +7,13 @@ public protocol TextOutput: AnyObject {
     /// Delivers `text` and returns the moment it was handed to the system
     /// (the end of the end-of-speech-to-text latency measurement).
     func deliver(_ text: String) throws -> DispatchTime
+    /// Called when `deliver` has failed for good: puts `text` where the user
+    /// can still get at it.
+    func keep(_ text: String)
+}
+
+public extension TextOutput {
+    func keep(_ text: String) {}
 }
 
 public enum OutputError: Error, CustomStringConvertible {
@@ -88,13 +95,7 @@ public final class PasteOutput: TextOutput {
                 // pasteboard (as plain data now, so it no longer depends on
                 // this process) rather than restoring over it.
                 log.warn("paste_not_read", ["waited_s": maxWait, "hint": "no text field focused? left on the clipboard"])
-                if pb.changeCount == ourChange {
-                    let plain = NSPasteboardItem()
-                    for t in Self.privacyTypes { plain.setData(Data(), forType: t) }
-                    plain.setString(promise.text, forType: .string)
-                    pb.clearContents()
-                    pb.writeObjects([plain])
-                }
+                if pb.changeCount == ourChange { keep(text) }
                 return posted
             }
             Thread.sleep(forTimeInterval: grace)
@@ -102,6 +103,17 @@ public final class PasteOutput: TextOutput {
             // copied), leave theirs alone.
             if pb.changeCount == ourChange { Self.restore(pb, saved) }
             return posted
+        }
+    }
+
+    /// Leaves the dictation on the pasteboard for a manual Cmd+V.
+    public func keep(_ text: String) {
+        autoreleasepool {
+            let plain = NSPasteboardItem()
+            for t in Self.privacyTypes { plain.setData(Data(), forType: t) }
+            plain.setString(text + " ", forType: .string)
+            pasteboard.clearContents()
+            pasteboard.writeObjects([plain])
         }
     }
 
@@ -180,6 +192,7 @@ public final class RecordingOutput: TextOutput, @unchecked Sendable {
     private let lock = NSLockLite()
     private var items: [String] = []
     public var failNext = 0
+    private var kept: [String] = []
 
     public init() {}
 
@@ -194,5 +207,8 @@ public final class RecordingOutput: TextOutput, @unchecked Sendable {
         return .now()
     }
 
+    public func keep(_ text: String) { lock.locked { kept.append(text) } }
+
+    public var keptTexts: [String] { lock.locked { kept } }
     public var texts: [String] { lock.locked { items } }
 }

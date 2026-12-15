@@ -41,9 +41,8 @@ public final class OfflineRunner {
         public var report: Pipeline.Report?
     }
 
-    /// Dictates one file and waits for its result. A recording long enough
-    /// to be split into chunks yields their texts joined in order, and the
-    /// report of the last chunk.
+    /// Dictates one file and waits for its result. If the recording is cut
+    /// short (device loss), that is what was heard up to there.
     public func run(_ wav: WAV, timeout: TimeInterval = 300) -> Result {
         let before = output.texts.count
         source.load(wav)

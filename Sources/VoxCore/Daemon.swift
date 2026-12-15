@@ -206,6 +206,7 @@ public final class Daemon {
 /// is not a terminal and nothing dictated is written anywhere.
 final class EchoOutput: TextOutput {
     let inner: TextOutput
+    func keep(_ text: String) { inner.keep(text) }
     init(_ inner: TextOutput) { self.inner = inner }
     func deliver(_ text: String) throws -> DispatchTime {
         let t = try inner.deliver(text)

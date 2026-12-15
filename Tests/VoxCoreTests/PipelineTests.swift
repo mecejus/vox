@@ -17,6 +17,9 @@ final class FakeTranscriber: Transcriber, @unchecked Sendable {
     var delay: TimeInterval = 0
 
     var isLoaded: Bool { lock.withLock { _loaded } }
+    private var _warms = 0
+    var warms: Int { lock.withLock { _warms } }
+    func warm() { lock.withLock { _warms += 1 } }
     var loads: Int { lock.withLock { _loads } }
     var calls: Int { lock.withLock { _calls } }
     var inputs: [(count: Int, finite: Bool)] { lock.withLock { _inputs } }
@@ -195,23 +198,24 @@ func pipelineLogQuiet() {
         r.shutdown()
     }
 
-    /// A long dictation is cut into chunks at pauses once a chunk is past
-    /// `chunkSeconds`, no cut lands in a phrase, and the chunks are pasted
+    /// A long dictation is cut into chunks at pauses before
+    /// `maxChunkSeconds`, no cut lands in a phrase, and the chunks are pasted
     /// together, in order.
     @Test func longDictationIsSplitAtPauses() {
         let fake = FakeTranscriber()
         var s = Pipeline.Settings()
-        s.chunkSeconds = 3
+        s.maxChunkSeconds = 3
+        s.cutSearchSeconds = 1.5
         let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
         _ = r.run(phrases(seconds: 12))
         let chunks = fake.contexts.count
         #expect(r.output.texts == [(0..<chunks).map { "dictation \($0 + 2)" }.joined(separator: " ")])
-        #expect((3...5).contains(chunks), "chunks: \(chunks)")
-        // Every chunk is at least chunkSeconds long except the last.
+        #expect((5...8).contains(chunks), "chunks: \(chunks)")
+        // No chunk is longer than the limit, or cut before the searched part.
         let lengths = fake.inputs.dropFirst().map { Double($0.count) / 16_000 }
-        #expect(lengths.dropLast().allSatisfy { $0 >= 2.5 }, "lengths: \(lengths)")
+        #expect(lengths.allSatisfy { $0 <= 3.05 } && lengths.dropLast().allSatisfy { $0 >= 1.3 }, "lengths: \(lengths)")
         r.shutdown()
     }
 
@@ -221,10 +225,8 @@ func pipelineLogQuiet() {
     @Test func continuousSpeechIsCutBeforeTheWindowFills() {
         let fake = FakeTranscriber()
         var s = Pipeline.Settings()
-        s.minChunkSeconds = 2
-        s.chunkSeconds = 3
         s.maxChunkSeconds = 4
-        s.quietSearchSeconds = 1
+        s.cutSearchSeconds = 1
         let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
@@ -244,7 +246,8 @@ func pipelineLogQuiet() {
         fake.script = [.text(""), .text("First part."), .text("second part,"), .text("third part."),
                        .text("fourth part."), .text("fifth part."), .text("sixth part.")]
         var s = Pipeline.Settings()
-        s.chunkSeconds = 3
+        s.maxChunkSeconds = 3
+        s.cutSearchSeconds = 1.5
         let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
@@ -267,11 +270,12 @@ func pipelineLogQuiet() {
         let fake = FakeTranscriber()
         fake.script = [.text(""), .text("We will meet on Thursday"), .text("Thursday afternoon in the office.")]
         var s = Pipeline.Settings()
-        s.chunkSeconds = 3
+        s.maxChunkSeconds = 3
+        s.cutSearchSeconds = 1.5
         let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
-        _ = r.run(phrases(seconds: 5))
+        _ = r.run(phrases(seconds: 4.5))
         #expect(r.output.texts == ["We will meet on Thursday afternoon in the office."], "\(r.output.texts)")
         r.shutdown()
     }
@@ -281,7 +285,8 @@ func pipelineLogQuiet() {
     @Test func nothingIsPastedUntilTheKeyIsReleased() {
         let fake = FakeTranscriber()
         var s = Pipeline.Settings()
-        s.chunkSeconds = 3
+        s.maxChunkSeconds = 3
+        s.cutSearchSeconds = 1.5
         let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
@@ -303,28 +308,35 @@ func pipelineLogQuiet() {
     @Test func failedChunkLeavesAGapNotALostDictation() {
         let fake = FakeTranscriber()
         let e = TranscribeError.inferenceFailed(-6)
-        fake.script = [.text(""), .fail(e), .fail(e), .text(""), .fail(e), .text("the end.")]
+        fake.script = [.text(""), .fail(e), .fail(e), .text(""), .text("the end.")]
         var s = Pipeline.Settings()
-        s.chunkSeconds = 3
+        s.maxChunkSeconds = 3
+        s.cutSearchSeconds = 1.5
         let r = OfflineRunner(transcriber: fake, settings: s, speed: 10)
         pipelineLogQuiet()
         #expect(r.start(timeout: 5))
-        #expect(r.run(phrases(seconds: 5)).text == "[…] the end.")
+        #expect(r.run(phrases(seconds: 4.5)).text == "[…] the end.")
         // Nothing of it leaks into the next dictation.
         #expect(r.run(speechLike(seconds: 1)).text?.hasPrefix("dictation") == true)
         r.shutdown()
     }
 
-    @Test func pauseDetectorFindsSilenceNotSpeech() {
-        var d = Speech.PauseDetector()
-        let talk = phrases(seconds: 1.4, talk: 1.4, pause: 0).samples
-        let quiet = [Float](repeating: 0.0005, count: 8_000)
-        talk.withUnsafeBufferPointer { d.feed($0) }
-        #expect(d.quietSeconds < 0.05)
-        quiet.withUnsafeBufferPointer { d.feed($0) }
-        #expect(d.quietSeconds > 0.45)
-        talk.withUnsafeBufferPointer { d.feed(UnsafeBufferPointer(rebasing: $0[0..<1_600])) }
-        #expect(d.quietSeconds < 0.05)
+    /// A press after a break wakes the model before the audio arrives; one
+    /// right after a dictation does not.
+    @Test func pressAfterABreakWakesTheModel() {
+        let fake = FakeTranscriber()
+        var s = Pipeline.Settings()
+        s.warmAfterSeconds = 0.5
+        let r = makeRunner(fake, s)
+        #expect(r.start(timeout: 5))
+        _ = r.run(speechLike(seconds: 1))
+        let before = fake.warms
+        _ = r.run(speechLike(seconds: 1))
+        #expect(fake.warms == before)
+        Thread.sleep(forTimeInterval: 0.6)
+        #expect(r.run(speechLike(seconds: 1)).text != nil)
+        #expect(fake.warms == before + 1)
+        r.shutdown()
     }
 
     /// With no free buffer to roll into, the recording ends at the cap and
@@ -387,18 +399,16 @@ func pipelineLogQuiet() {
         r.shutdown()
     }
 
-    /// Two failures in a row reload the model, and the same audio is tried
-    /// once more on the fresh one: the dictation is not lost.
-    @Test func repeatedModelErrorsReloadAndRetryTheSameAudio() {
+    /// Two failures in a row fail the dictation and reload the model for
+    /// the next one.
+    @Test func repeatedModelErrorsReloadTheModel() {
         let fake = FakeTranscriber()
-        // Warm-up, two failures, the warm-up after the reload, then success.
         fake.script = [.text(""), .fail(.inferenceFailed(-6)), .fail(.inferenceFailed(-6)), .text(""), .text("back")]
         let r = makeRunner(fake)
         #expect(r.start(timeout: 5))
-        let a = r.run(speechLike(seconds: 1))
-        #expect(a.text == "back")
-        #expect(fake.loads == 2) // reloaded after the second failure
-        #expect(fake.inputs[1].count == fake.inputs[4].count) // same audio
+        #expect(r.run(speechLike(seconds: 1)).text == nil)
+        #expect(fake.loads == 2)
+        #expect(r.run(speechLike(seconds: 1)).text == "back")
         r.shutdown()
     }
 
@@ -407,7 +417,7 @@ func pipelineLogQuiet() {
     @Test func persistentModelErrorsFailOneDictationOnly() {
         let fake = FakeTranscriber()
         let e = TranscribeError.inferenceFailed(-6)
-        fake.script = [.text(""), .fail(e), .fail(e), .text(""), .fail(e)]
+        fake.script = [.text(""), .fail(e), .fail(e), .text("")]
         let r = makeRunner(fake)
         #expect(r.start(timeout: 5))
         let a = r.run(speechLike(seconds: 1))
@@ -448,24 +458,12 @@ func pipelineLogQuiet() {
         r.shutdown()
     }
 
-    @Test func failedPasteIsRetried() {
-        let fake = FakeTranscriber()
-        var s = Pipeline.Settings()
-        s.pasteRetryDelay = 0.01
-        let r = makeRunner(fake, s)
-        #expect(r.start(timeout: 5))
-        r.output.failNext = 1
-        #expect(r.run(speechLike(seconds: 1)).text != nil)
-        r.shutdown()
-    }
-
     @Test func outputFailureDoesNotStopLaterDictations() {
         let fake = FakeTranscriber()
         var s = Pipeline.Settings()
-        s.pasteRetryDelay = 0.01
         let r = makeRunner(fake, s)
         #expect(r.start(timeout: 5))
-        r.output.failNext = 2
+        r.output.failNext = 1
         let a = r.run(speechLike(seconds: 1))
         guard case .failed? = a.report?.outcome else {
             Issue.record("expected failure")

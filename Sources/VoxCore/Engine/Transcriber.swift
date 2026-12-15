@@ -26,6 +26,9 @@ public protocol Transcriber: AnyObject {
     /// from repeated inference failures.
     func load() throws
     func unload()
+    /// Touches the loaded model so memory the system compressed or swapped
+    /// out while idle is back before the next `transcribe`. Must be quick.
+    func warm()
     /// `samples` are 16 kHz mono. `timeout` bounds the call; past it the
     /// call is aborted and throws `.timedOut`.
     func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval) throws -> String
@@ -35,6 +38,8 @@ public protocol Transcriber: AnyObject {
 }
 
 public extension Transcriber {
+    func warm() {}
+
     func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval, context: String) throws -> String {
         try transcribe(samples, timeout: timeout)
     }

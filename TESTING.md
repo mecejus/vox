@@ -43,13 +43,13 @@ trim, whisper.cpp and the ordered output. It asserts WER < 0.25 and latency
 |---|---|---|
 | Device loss mid-recording | `deviceLossMidRecordingKeepsWhatWasSaidAndRecovers` (fake model), `deviceLossWithRealModel` | The audio up to the loss is transcribed. The next dictation works normally. No crash. |
 | Corrupt audio chunk (NaN, ±Inf, 1e9) | `corruptChunkIsRepairedBeforeTheModel`, `corruptChunkWithRealModel` | Samples repaired before the model. The model never sees a non-finite value, and the sentence still comes through (WER < 0.4). |
-| Model error | `repeatedModelErrorsReloadAndRetryTheSameAudio`, `persistentModelErrorsFailOneDictationOnly`, `modelErrorsRecoverWithRealModel` | Each failure is logged and retried. The second in a row reloads the model and the same audio gets one more try, so the dictation survives. Only if that fails too is it reported failed (error cue), and the next dictation works. |
+| Model error | `repeatedModelErrorsReloadTheModel`, `persistentModelErrorsFailOneDictationOnly`, `modelErrorsRecoverWithRealModel` | A failure is logged and retried once. The second in a row fails the dictation (error cue) and reloads the model, and the next dictation works. |
 | Inference hang | `modelTimeoutIsRetriedNotAHang`, `inferenceDeadlineAbortsAndEngineSurvives` | A real whisper.cpp call is aborted via its abort callback when the deadline passes. The same engine transcribes correctly afterwards. |
 | Missing / corrupt model file | `missingModelIsRetriedWithoutCrashing`, `missingModelFileIsAnErrorNotACrash`, `corruptModelFileIsAnErrorNotACrash` | An error, not a crash. Presses are refused (logged) until the model loads, and loading is retried. |
 | Audio start failure | `failedStartIsReportedAndTheNextPressWorks` | Logged as an error. The next press works. |
-| Output (paste) failure | `failedPasteIsRetried`, `outputFailureDoesNotStopLaterDictations`, `nothingReadsItSoTheDictationStaysOnTheClipboard` | A failed paste is retried once. If both fail, the text is left on the clipboard and later dictations are unaffected. A paste nothing reads stays on the clipboard. |
+| Output (paste) failure | `outputFailureDoesNotStopLaterDictations`, `nothingReadsItSoTheDictationStaysOnTheClipboard` | A failed paste is not retried: the text is left on the clipboard and later dictations are unaffected. A paste nothing reads stays on the clipboard. |
 | Backlog | `backlogRefusesNewPressInsteadOfGrowing` | With every buffer busy, a press is refused (logged). Capacity returns once the backlog drains. |
-| Long dictation | `longDictationIsSplitAtPauses`, `continuousSpeechIsCutBeforeTheWindowFills`, `chunksCarryTheDictationSoFarAsContext`, `wordsRepeatedAcrossACutArePastedOnce`, `pauseDetectorFindsSilenceNotSpeech`, `longDictationInChunksKeepsEveryWord` (real model), `longRecordingRollsOverIntoChunks`, `nothingIsPastedUntilTheKeyIsReleased`, `failedChunkLeavesAGapNotALostDictation`, `recordingIsCappedWhenNoBufferIsFree` | Split at pauses; speech with no usable pause is cut at its quietest moment before `maxChunkSeconds`, so no chunk outgrows Whisper's window. Each chunk gets the dictation so far as context, a new dictation none, and a word repeated at the join is pasted once. Nothing is pasted while the key is held; on release all chunks are pasted once, in order, with `[…]` where one failed every attempt. With the real model the joined text matches the whole script. The recording ends only if no buffer is free. |
+| Long dictation | `longDictationIsSplitAtPauses`, `continuousSpeechIsCutBeforeTheWindowFills`, `chunksCarryTheDictationSoFarAsContext`, `wordsRepeatedAcrossACutArePastedOnce`, `bestCutIsTheMiddleOfTheLongestPause`, `pressAfterABreakWakesTheModel`, `longDictationInChunksKeepsEveryWord` (real model), `longRecordingRollsOverIntoChunks`, `nothingIsPastedUntilTheKeyIsReleased`, `failedChunkLeavesAGapNotALostDictation`, `recordingIsCappedWhenNoBufferIsFree` | Split at the longest pause near the end of a full chunk; speech with no usable pause is cut at its quietest moment before `maxChunkSeconds`, so no chunk outgrows Whisper's window. Each chunk gets the dictation so far as context, a new dictation none, and a word repeated at the join is pasted once. Nothing is pasted while the key is held; on release all chunks are pasted once, in order, with `[…]` where one failed every attempt. With the real model the joined text matches the whole script. The recording ends only if no buffer is free. |
 
 ## Latency: end of speech → text output
 
@@ -134,6 +134,29 @@ Tried and dropped: pasting a chunk without its final period and letting the
 next chunk decide whether the sentence went on. With a context that ends
 unpunctuated, Whisper stops punctuating the whole next chunk, which is worse
 than an occasional period at a mid-sentence cut.
+
+Changed on 2026-12-15: chunks are no longer cut at the first good pause after
+18 s. They run to 28.5 s and are cut in the middle of the longest pause in
+their last 10 s, without overlap, so dictations under 28 s are never cut.
+Four clips of about 45-55 s (3 English, 1 Lithuanian): no missing or doubled
+words with either version, but two of the old cuts fell in running speech and
+none of the new ones do. Remaining differences are numerals and Lithuanian
+letter endings.
+
+## Responsiveness (2026-12-15)
+
+- **`fast_decode` re-tested and rejected again.** On 24 short sentences (18
+  English, 6 Lithuanian, half with noise) with decoder loops bounded, padding
+  of 600-900 frames took 1.0-1.9 s typically but mean WER was 0.08-0.16
+  against 0.010 for the full window, mostly dropped phrases ("Commit and push
+  it." became "and push it.").
+- **Waking the model on key press.** In the service log (377 dictations under
+  20 s), inference took a median 2.26 s right after another dictation and
+  2.6 s after 5 idle minutes or more. The wake-up takes about 0.1 s when the
+  model is already resident and 0.8 s when it is not.
+- **Bounded decoding.** An uncertain decode is redone at most once instead of
+  up to five times, and a decoder loop is cut off. Output on the 24 sentences
+  is unchanged.
 
 ## Soak test: 1 hour
 

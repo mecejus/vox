@@ -81,6 +81,16 @@ public final class WhisperEngine: Transcriber {
         }
     }
 
+    /// A tiny window runs every layer, so it touches all the weights at a
+    /// fraction of the cost of a real one.
+    public func warm() {
+        guard let ctx else { return }
+        abort.deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        abort.fired = false
+        let quiet = (0..<16_000).map { Float($0 % 7) * 1e-5 }
+        _ = quiet.withUnsafeBufferPointer { try? run(ctx, $0, audioCtx: 64, prompt: nil, timeout: 10, maxTokens: 1) }
+    }
+
     public func transcribe(_ samples: UnsafeBufferPointer<Float>, timeout: TimeInterval) throws -> String {
         try transcribe(samples, timeout: timeout, context: "")
     }
@@ -116,7 +126,7 @@ public final class WhisperEngine: Transcriber {
     }
 
     private func run(_ ctx: OpaquePointer, _ samples: UnsafeBufferPointer<Float>, audioCtx: Int,
-                     prompt: UnsafeMutablePointer<CChar>?, timeout: TimeInterval) throws -> String {
+                     prompt: UnsafeMutablePointer<CChar>?, timeout: TimeInterval, maxTokens: Int? = nil) throws -> String {
         var p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         p.n_threads = Int32(options.threads)
         p.language = UnsafePointer(languageC)
@@ -136,6 +146,13 @@ public final class WhisperEngine: Transcriber {
         p.suppress_blank = true
         p.suppress_nst = true
         p.audio_ctx = Int32(audioCtx)
+        // Bounds the slow outliers. A decode Whisper is unsure about is
+        // redone at most once (by default up to five times, five decoders
+        // each), and a decoder loop stops at far more text than anyone can
+        // say in the time instead of running to the model's limit.
+        p.temperature_inc = maxTokens == nil ? 0.6 : 0
+        p.greedy.best_of = 1
+        p.max_tokens = Int32(maxTokens ?? min(Int(Double(samples.count) / 16_000 * 15) + 40, 1 << 20))
         if let prompt { p.initial_prompt = UnsafePointer(prompt) }
         p.abort_callback = { data in
             guard let data else { return false }

@@ -188,6 +188,19 @@ func tempDir() -> URL {
         #expect(b.count == 3)
     }
 
+    @Test func bestCutIsTheMiddleOfTheLongestPause() {
+        // Speech with a 0.2 s gap at 2 s, a 0.8 s one at 4 s, 0.2 s at 7 s.
+        var s = (0..<128_000).map { Float(sin(Double($0) * 0.1) * 0.3) }
+        for (at, len) in [(2.0, 0.2), (4.0, 0.8), (7.0, 0.2)] {
+            for i in Int(at * 16_000)..<Int((at + len) * 16_000) { s[i] = 0.0005 }
+        }
+        let p = s.withUnsafeBufferPointer { Speech.bestCut($0, within: 16_000 * 7) }
+        #expect(abs(Double(p) / 16_000 - 4.4) < 0.03)
+        // Only the later part is searched.
+        let q = s.withUnsafeBufferPointer { Speech.bestCut($0, within: 16_000 * 2) }
+        #expect(abs(Double(q) / 16_000 - 7.1) < 0.03)
+    }
+
     @Test func quietestPointFallsInTheGapBetweenWords() {
         // 3 s of tone with a 60 ms near-silent gap at 2.2 s.
         var s = (0..<48_000).map { Float(sin(Double($0) * 0.2) * 0.3) }

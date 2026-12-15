@@ -8,13 +8,9 @@ public enum Speech {
     public static let rate = 16_000
     static let frame = 160 // 10 ms
 
-    /// Replaces NaN and infinities with 0 and clamps to [-1, 1]. Returns how
-    /// many samples needed fixing. A corrupt chunk then costs a click in the
-    /// audio instead of a poisoned model input.
-    @discardableResult
     /// The quietest moment in the last `within` samples of `s`: the middle
     /// of the 30 ms stretch with the least energy, which in running speech
-    /// falls between words. Where a chunk is cut when no pause comes.
+    /// falls between words. Where a chunk is cut when there is no pause.
     public static func quietestPoint(_ s: UnsafeBufferPointer<Float>, within: Int) -> Int {
         let start = max(0, s.count - within)
         let frames = (s.count - start) / frame
@@ -37,6 +33,37 @@ public enum Speech {
         return start + best * frame + span * frame / 2
     }
 
+    /// Where to cut a chunk that is followed by more speech: the middle of
+    /// the longest pause in the last `within` samples, so neither side loses
+    /// the edge of a word, or the quietest point when there is no pause.
+    public static func bestCut(_ s: UnsafeBufferPointer<Float>, within: Int) -> Int {
+        let start = max(0, s.count - within)
+        let frames = (s.count - start) / frame
+        guard frames >= 1, let base = s.baseAddress else { return s.count }
+        var rms = [Float](repeating: 0, count: frames)
+        for i in 0..<frames {
+            vDSP_rmsqv(base + start + i * frame, 1, &rms[i], vDSP_Length(frame))
+        }
+        let sorted = rms.sorted()
+        let floor = sorted[frames / 10]
+        let loud = sorted[min(frames - 1, frames * 95 / 100)]
+        // Clearly below speech, but above the noise of a noisy room.
+        let threshold = max(0.002, loud * 0.08, min(floor * 2, loud * 0.25))
+        var best = 0..<0
+        var runStart = 0
+        for i in 0...frames where i == frames || rms[i] >= threshold {
+            // Ties go to the later pause, so the chunk is as long as it can be.
+            if i - runStart >= max(best.count, 1) { best = runStart..<i }
+            runStart = i + 1
+        }
+        guard best.count >= 15 else { return quietestPoint(s, within: within) }  // 150 ms
+        return start + (best.lowerBound + best.upperBound) * frame / 2
+    }
+
+    /// Replaces NaN and infinities with 0 and clamps to [-1, 1]. Returns how
+    /// many samples needed fixing. A corrupt chunk then costs a click in the
+    /// audio instead of a poisoned model input.
+    @discardableResult
     public static func sanitize(_ s: UnsafeMutableBufferPointer<Float>) -> Int {
         var fixed = 0
         for i in s.indices {
@@ -95,57 +122,5 @@ public enum Speech {
         let lo = max(0, first * frame - pad)
         let hi = min(s.count, (last + 1) * frame + pad)
         return Analysis(speech: lo..<hi, peak: peak, noiseFloor: floor)
-    }
-
-    /// Streaming pause finder for a live recording: tracks the speech level
-    /// and the noise floor over 10 ms frames and reports how long the input
-    /// has been quiet. Long dictations are split at these pauses, so a split
-    /// never lands inside a word.
-    public struct PauseDetector {
-        private var floor: Float = 0.01
-        private var loud: Float = 0
-        private var partial: [Float] = []
-        /// Consecutive quiet frames at the end of what was fed.
-        public private(set) var quietFrames = 0
-
-        public init() {}
-
-        public var quietSeconds: Double { Double(quietFrames * Speech.frame) / Double(Speech.rate) }
-
-        public mutating func feed(_ s: UnsafeBufferPointer<Float>) {
-            var i = 0
-            if !partial.isEmpty {
-                let need = Speech.frame - partial.count
-                let take = min(need, s.count)
-                partial.append(contentsOf: s[0..<take])
-                i = take
-                if partial.count == Speech.frame {
-                    let p = partial
-                    p.withUnsafeBufferPointer { frame($0.baseAddress!) }
-                    partial.removeAll(keepingCapacity: true)
-                }
-            }
-            guard let base = s.baseAddress else { return }
-            while i + Speech.frame <= s.count {
-                frame(base + i)
-                i += Speech.frame
-            }
-            if i < s.count { partial.append(contentsOf: s[i...]) }
-        }
-
-        /// Starts a new chunk: the levels carry over, the quiet run does not.
-        public mutating func resetRun() { quietFrames = 0 }
-
-        private mutating func frame(_ p: UnsafePointer<Float>) {
-            var rms: Float = 0
-            vDSP_rmsqv(p, 1, &rms, vDSP_Length(Speech.frame))
-            // Loudness decays slowly (half-life about 7 s) and jumps up at
-            // once; the floor follows quiet frames at once and creeps up
-            // through sustained noise.
-            loud = max(rms, loud * 0.999)
-            floor = rms < floor ? rms : floor + (rms - floor) * 0.002
-            let threshold = max(0.002, floor * 3, loud * 0.08)
-            quietFrames = rms < threshold ? quietFrames + 1 : 0
-        }
     }
 }

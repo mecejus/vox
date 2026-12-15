@@ -84,7 +84,8 @@ struct IntegrationTests {
         ]
         let wav = try Fixture.speech(script.joined(separator: " [[slnc 700]] "))
         var s = Pipeline.Settings()
-        s.chunkSeconds = 4
+        s.maxChunkSeconds = 7
+        s.cutSearchSeconds = 4
         let r = OfflineRunner(transcriber: Fixture.engine(), settings: s, speed: 4)
         #expect(r.start(timeout: 120))
         _ = r.run(wav)

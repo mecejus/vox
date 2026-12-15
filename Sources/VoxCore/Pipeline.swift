@@ -24,17 +24,19 @@ import Foundation
 ///     whole dictation is pasted once, after the key is released. A failure
 ///     then costs one chunk, not the whole dictation (`gapMarker` shows
 ///     where), and releasing the key only waits for the last chunk. Chunks
-///     stay inside Whisper's 30 s window
-///     (`maxChunkSeconds`) and are cut at the best pause on offer: a
-///     sentence-length one after `minChunkSeconds`, any after
-///     `chunkSeconds`, else the quietest moment of the last
-///     `quietSearchSeconds`. Each chunk is transcribed with the end of the
-///     previous one as context, so a sentence carries on across the cut.
+///     stay inside Whisper's 30 s window: at `maxChunkSeconds` the chunk
+///     is cut in the middle of the longest pause of its last
+///     `cutSearchSeconds`, so most dictations are never cut at all. Each
+///     chunk is transcribed with the end of the previous one as context,
+///     so a sentence carries on across the cut.
 ///     When no buffer is free, the chunk keeps growing; only when its
 ///     buffer (`maxRecordSeconds`) is full is the recording ended.
-///   - A failed transcription is retried, the last time on a reloaded
-///     model; a failed paste is retried once, and if that fails too the
-///     text is left on the clipboard.
+///   - A failed transcription is retried once; two failures in a row
+///     reload the model for the next one. A failed paste is not retried:
+///     the text is left on the clipboard.
+///   - A key press after a while without dictation wakes the model
+///     (`Transcriber.warm`) while the user speaks, so the first dictation
+///     after a break does not wait for its memory to be paged back in.
 ///   - Dictated audio and text live only in memory and are never written
 ///     anywhere but the pasteboard, for the paste itself.
 ///   - The ring between the audio thread and the drain holds seconds of
@@ -44,34 +46,21 @@ import Foundation
 public final class Pipeline: @unchecked Sendable {
     public struct Settings {
         public var maxRecordSeconds: Int = 1200
-        /// Once a chunk is this long, it is ended at a sentence-length
-        /// pause (`sentencePauseSeconds`).
-        public var minChunkSeconds: Double = 18
-        /// Once a chunk is this long, it is ended at any pause
-        /// (`pauseSeconds`).
-        public var chunkSeconds: Double = 26
-        /// A chunk never grows past this while a buffer is free. Whisper
-        /// hears 30 s at a time and, with timestamps off, cuts longer audio
-        /// at exactly 30 s, often mid-word, and decodes the rest without
-        /// context; words at that cut were lost. Here the chunk is cut at
-        /// the quietest moment of its last `quietSearchSeconds` instead.
-        public var maxChunkSeconds: Double = 29
-        public var quietSearchSeconds: Double = 2.5
-        /// Quiet that counts as the end of a sentence.
-        public var sentencePauseSeconds: Double = 0.6
-        /// Quiet that counts as a pause between words.
-        public var pauseSeconds: Double = 0.25
-        /// How much of the pause is repeated at the start of the next chunk,
-        /// so the model never starts mid-sound.
-        public var overlapSeconds: Double = 0.2
+        /// A chunk is cut when it gets this long. Whisper hears 30 s at a
+        /// time and, with timestamps off, cuts longer audio at exactly 30 s,
+        /// often mid-word, and decodes the rest without context; words at
+        /// that cut were lost.
+        public var maxChunkSeconds: Double = 28.5
+        /// The cut goes to the longest pause in this much of the chunk's end.
+        public var cutSearchSeconds: Double = 10
+        /// A press this long after the model last ran wakes it first.
+        public var warmAfterSeconds: TimeInterval = 30
         /// At most this much of the previous chunk's text is given to the
         /// model as context for the next one, within one dictation.
         public var contextChars: Int = 220
         /// Stands in for a chunk that could not be transcribed, so a gap in
         /// a long dictation is visible rather than silent.
         public var gapMarker: String = "[…]"
-        /// Delay before the one retry of a failed paste.
-        public var pasteRetryDelay: TimeInterval = 0.4
         public var queueDepth: Int = 2
         /// Shorter recordings (or recordings with less speech than this) are
         /// ignored as stray taps.
@@ -129,7 +118,6 @@ public final class Pipeline: @unchecked Sendable {
         /// Resampled samples that arrived after the buffer filled; they open
         /// the next chunk when the recording rolls over.
         var spill: [Float] = []
-        var pause = Speech.PauseDetector()
         /// The chunk before this one in the same dictation.
         var follows: Int?
         init(id: Int, buffer: SampleBuffer, resampler: Resampler) {
@@ -178,6 +166,8 @@ public final class Pipeline: @unchecked Sendable {
     private var stopping = false
     private var worker: Thread?
     private var modelReady = false        // guarded by jobsLock
+    private var warmWanted = false        // guarded by jobsLock
+    private var lastModelUse = DispatchTime.now()  // guarded by jobsLock
     private var inFlightSamples = 0       // guarded by jobsLock
     private var unreported = 0            // guarded by jobsLock: enqueued, not yet reported
     private var consecutiveFailures = 0   // worker only
@@ -290,6 +280,7 @@ public final class Pipeline: @unchecked Sendable {
             return
         }
         chimes.play(.start)
+        requestWarm()
         do {
             try source.start()
         } catch {
@@ -321,7 +312,7 @@ public final class Pipeline: @unchecked Sendable {
             guard let self, let s = self.session else { return }
             self.drain(s)
             if s.buffer.isFull {
-                if !s.capped, !self.rollOver(s, overlap: 0, reason: "full") {
+                if !s.capped, !self.rollOver(s, cut: s.buffer.count, reason: "full") {
                     s.capped = true
                     log.warn("recording_capped", ["seconds": self.settings.maxRecordSeconds, "reason": "no free buffer"])
                     self.finish(s, released: .now(), reason: "max duration")
@@ -331,19 +322,11 @@ public final class Pipeline: @unchecked Sendable {
             // When no buffer is free, rollOver fails and the chunk keeps
             // growing; the next tick tries again.
             let set = self.settings
-            let seconds = Double(s.buffer.count) / Double(Speech.rate)
-            let start = min(set.minChunkSeconds, set.chunkSeconds)
-            guard seconds >= start else { return }
-            if seconds >= max(set.maxChunkSeconds, set.chunkSeconds) {
-                let cut = Speech.quietestPoint(s.buffer.samples, within: Int(set.quietSearchSeconds * Double(Speech.rate)))
-                _ = self.rollOver(s, cut: cut, overlap: 0, reason: "longest")
-                return
-            }
-            let needed = seconds >= set.chunkSeconds ? set.pauseSeconds : set.sentencePauseSeconds
-            if s.pause.quietSeconds >= needed {
-                _ = self.rollOver(s, overlap: Int(set.overlapSeconds * Double(Speech.rate)),
-                                  reason: needed == set.pauseSeconds ? "pause" : "sentence")
-            }
+            let longest = Int(set.maxChunkSeconds * Double(Speech.rate))
+            guard s.buffer.count >= longest else { return }
+            let cut = Speech.bestCut(UnsafeBufferPointer(rebasing: s.buffer.samples[..<longest]),
+                                     within: Int(set.cutSearchSeconds * Double(Speech.rate)))
+            _ = self.rollOver(s, cut: cut, reason: "pause")
         }
         s.drainTimer = timer
         timer.resume()
@@ -359,7 +342,6 @@ public final class Pipeline: @unchecked Sendable {
                 s.resampler.process(UnsafeBufferPointer(rebasing: tmp[0..<n])) { out in
                     let kept = s.buffer.append(out)
                     if kept < out.count { s.spill.append(contentsOf: out[kept...]) }
-                    s.pause.feed(out)
                 }
                 if s.buffer.isFull { break }
             }
@@ -371,26 +353,22 @@ public final class Pipeline: @unchecked Sendable {
         }
     }
 
-    /// The key is still held: hand the current buffer, up to `cut` (default:
-    /// all of it), to the worker as one chunk and keep recording into a
+    /// The key is still held: hand the current buffer, up to `cut`, to the
+    /// worker as one chunk and keep recording into a
     /// fresh one, without stopping the microphone or resetting the
-    /// resampler. The new chunk opens with the `overlap` samples before the
-    /// cut and everything after it. Returns false when no buffer is free.
-    private func rollOver(_ s: Session, cut: Int? = nil, overlap: Int, reason: String) -> Bool {
+    /// resampler. The new chunk opens with everything after the cut. Returns false when no buffer is free.
+    private func rollOver(_ s: Session, cut: Int, reason: String) -> Bool {
         guard session === s, let buffer = pool.take() else { return false }
         let next = Session(id: nextID, buffer: buffer, resampler: s.resampler)
         nextID += 1
         next.follows = s.id
-        let end = min(cut ?? s.buffer.count, s.buffer.count)
-        let from = end - min(overlap, end)
-        if from < s.buffer.count {
-            _ = buffer.append(UnsafeBufferPointer(rebasing: s.buffer.samples[from...]))
+        let end = min(cut, s.buffer.count)
+        if end < s.buffer.count {
+            _ = buffer.append(UnsafeBufferPointer(rebasing: s.buffer.samples[end...]))
         }
         s.buffer.truncate(to: end)
         s.spill.withUnsafeBufferPointer { _ = buffer.append($0) }
         s.spill.removeAll()
-        next.pause = s.pause
-        next.pause.resetRun()
         next.drainTimer = s.drainTimer
         s.drainTimer = nil
         session = next
@@ -417,6 +395,16 @@ public final class Pipeline: @unchecked Sendable {
         log.debug("recording_finished", ["id": s.id, "reason": reason,
                                          "seconds": Double(s.buffer.count) / Double(Speech.rate)])
         enqueue(Job(id: s.id, buffer: s.buffer, released: released, follows: s.follows, last: true))
+    }
+
+    /// Has the worker wake the model if it has been idle for a while.
+    private func requestWarm() {
+        jobsLock.lock()
+        if jobs.isEmpty, inFlightSamples == 0, Self.seconds(since: lastModelUse) >= settings.warmAfterSeconds {
+            warmWanted = true
+            jobsLock.signal()
+        }
+        jobsLock.unlock()
     }
 
     private func enqueue(_ job: Job) {
@@ -454,7 +442,16 @@ public final class Pipeline: @unchecked Sendable {
         loadModel()
         while true {
             jobsLock.lock()
-            while jobs.isEmpty && !stopping { jobsLock.wait() }
+            while jobs.isEmpty && !stopping && !warmWanted { jobsLock.wait() }
+            let warm = warmWanted && jobs.isEmpty && !stopping
+            warmWanted = false
+            if warm {
+                jobsLock.unlock()
+                let t0 = DispatchTime.now()
+                transcriber.warm()
+                log.info("model_woken", ["ms": Self.ms(since: t0)])
+                continue
+            }
             if jobs.isEmpty && stopping {
                 jobsLock.unlock()
                 return
@@ -465,6 +462,7 @@ public final class Pipeline: @unchecked Sendable {
             process(job)
             jobsLock.lock()
             inFlightSamples = 0
+            lastModelUse = .now()
             jobsLock.unlock()
         }
     }
@@ -571,11 +569,11 @@ public final class Pipeline: @unchecked Sendable {
         var result: String?
         var failure = Outcome.noSpeech
         // What was said exists only in this buffer, so a model error is not
-        // the end of it: retry, and the second failure in a row reloads the
-        // model so the last attempt runs on a fresh one.
+        // the end of it: retry once. The second failure in a row reloads
+        // the model for whatever comes next.
         let speechSeconds = Double(speech.count) / Double(Speech.rate)
         var context = Seam.context(previous, maxChars: settings.contextChars)
-        for attempt in 1...3 {
+        for attempt in 1...2 {
             do {
                 var t = try transcriber.transcribe(speech, timeout: timeout, context: context)
                 if !context.isEmpty, WhisperEngine.looksDegenerate(t, seconds: speechSeconds) {
@@ -620,19 +618,13 @@ public final class Pipeline: @unchecked Sendable {
     private func deliver(_ text: String, _ pending: Report, released: DispatchTime) {
         outputQueue.async {
             var report = pending
-            for attempt in 1...2 {
-                do {
-                    let at = try self.output.deliver(text)
-                    report.outcome = .delivered(chars: text.count)
-                    report.latency = Double(at.uptimeNanoseconds &- released.uptimeNanoseconds) / 1e9
-                    break
-                } catch {
-                    report.outcome = .failed(String(describing: error))
-                    log.error("output_failed", ["id": report.id, "error": error, "attempt": attempt])
-                    if attempt == 1 { Thread.sleep(forTimeInterval: self.settings.pasteRetryDelay) }
-                }
-            }
-            if case .failed = report.outcome {
+            do {
+                let at = try self.output.deliver(text)
+                report.outcome = .delivered(chars: text.count)
+                report.latency = Double(at.uptimeNanoseconds &- released.uptimeNanoseconds) / 1e9
+            } catch {
+                report.outcome = .failed(String(describing: error))
+                log.error("output_failed", ["id": report.id, "error": error])
                 self.output.keep(text)
                 self.chimes.play(.error)
             }

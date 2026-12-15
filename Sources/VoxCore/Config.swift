@@ -50,7 +50,7 @@ public struct Config: Codable, Equatable, Sendable {
         case logKeep = "log_keep"
     }
 
-    public static let defaultModelFile = "ggml-small.bin"
+    public static let defaultModelFile = "ggml-large-v3-turbo-q5_0.bin"
 
     public init() {}
 

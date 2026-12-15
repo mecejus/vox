@@ -12,9 +12,9 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 CONFIG_DIR="$HOME/.config/vox"
 LOG_DIR="$HOME/Library/Logs/vox"
 MODEL_DIR="$HOME/Library/Application Support/vox/models"
-MODEL="ggml-small.bin"
+MODEL="ggml-large-v3-turbo-q5_0.bin"
 MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$MODEL"
-MODEL_SHA1="55356645c2b361a969dfd0ef2c5a50d530afd8d5"
+MODEL_SHA1="e050f7970618a659205450ad97eb95a18d69c9ee"
 
 # macOS ties an Accessibility grant to the binary's code signature. An ad hoc
 # signature binds it to one build's hash, so every rebuild would need the
@@ -91,7 +91,7 @@ CONFIGURED=$(/usr/bin/plutil -extract model raw -o - "$CONFIG_DIR/config.json" 2
 if [ -n "$CONFIGURED" ] && [ "$CONFIGURED" != "$MODEL" ]; then
   echo "Using the model in your config: $CONFIGURED"
 elif [ ! -f "$MODEL_DIR/$MODEL" ]; then
-  echo "Downloading the speech model ($MODEL, about 490 MB, once)..."
+  echo "Downloading the speech model ($MODEL, about 550 MB, once)..."
   mkdir -p "$MODEL_DIR"
   curl -fL# "$MODEL_URL" -o "$MODEL_DIR/$MODEL.part"
   got=$(shasum -a 1 "$MODEL_DIR/$MODEL.part" | cut -d' ' -f1)

@@ -158,10 +158,14 @@ letter endings.
   up to five times, and a decoder loop is cut off. Output on the 24 sentences
   is unchanged.
 
-## Default model: `small`, English (2026-12-15)
+## Default model: `large-v3-turbo`, English (2026-12-15)
 
-The default changed from `large-v3-turbo-q5_0` with language `auto` to `small`
-with language `en`. The numbers above this section are for the old default.
+`small` was the default for a short while because it is about four times
+faster, and it came close on the synthetic clips below. In real dictation its
+accuracy was clearly worse, so the default is `large-v3-turbo-q5_0` again. Clean
+`say` voices do not predict accuracy on real speech. The default language is
+now `en`; the numbers above this section were measured with `auto`.
+
 Short clips made with `say`, half of the first two rows with added noise,
 language `auto`; time is the median spent in the model.
 

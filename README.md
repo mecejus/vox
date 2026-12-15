@@ -14,7 +14,7 @@ It's built to run for weeks without slowing down or falling over. See
 
 - A Mac with Apple Silicon (M1 or later), macOS 14 or newer
 - The Command Line Tools (`xcode-select --install`). Full Xcode is not needed.
-- About 1 GB of disk (the default model is 490 MB) and about 700 MB of memory while running
+- About 1 GB of disk (the default model is 550 MB) and about 800 MB of memory while running
 
 ## Install
 
@@ -61,7 +61,7 @@ optional:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `model` | `ggml-small.bin` | model file; relative names resolve in `~/Library/Application Support/vox/models` |
+| `model` | `ggml-large-v3-turbo-q5_0.bin` | model file; relative names resolve in `~/Library/Application Support/vox/models` |
 | `language` | `en` | an ISO-639-1 code such as `en` or `lt`, or `auto` to detect it for each dictation |
 | `prompt` | `""` | text that primes spelling and vocabulary (names, jargon) |
 | `threads` | `0` | CPU threads for decoding (0 = performance cores) |
@@ -79,10 +79,11 @@ Restart the service after editing:
 
 Any ggml Whisper model works. Download one from
 [huggingface.co/ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)
-into the models folder and set `model`. On an M1, the default `small`
-takes about 0.5 s per short dictation. `large-v3-turbo` takes about 2 s and is
-more accurate, and much better in smaller languages such as Lithuanian
-(TESTING.md). For anything but English, also set `language`.
+into the models folder and set `model`. On an M1, the default
+`large-v3-turbo` takes about 2 s per short dictation. `small` takes about 0.5 s
+but gets noticeably more words wrong in everyday use, and is not usable for
+smaller languages such as Lithuanian (TESTING.md). For anything but English,
+also set `language`.
 
 ## Running as a service
 

@@ -28,7 +28,7 @@ func tempDir() -> URL {
         #expect(c.queueDepth == 8)
         #expect(c.maxRecordSeconds == 1)
         #expect(c.logLevel == "info")
-        #expect(c.language == "auto")
+        #expect(c.language == "en")
         #expect(notes.count == 3)
     }
 

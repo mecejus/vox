@@ -8,7 +8,7 @@ public struct Config: Codable, Equatable, Sendable {
     public var model: String = Config.defaultModelFile
 
     /// ISO-639-1 language hint such as "en", or "auto" to detect it.
-    public var language: String = "auto"
+    public var language: String = "en"
 
     /// CPU threads for decoding. 0 picks the performance-core count.
     public var threads: Int = 0
@@ -50,7 +50,7 @@ public struct Config: Codable, Equatable, Sendable {
         case logKeep = "log_keep"
     }
 
-    public static let defaultModelFile = "ggml-large-v3-turbo-q5_0.bin"
+    public static let defaultModelFile = "ggml-small.bin"
 
     public init() {}
 
@@ -84,7 +84,7 @@ public struct Config: Codable, Equatable, Sendable {
         clamp(&logMaxBytes, 64 << 10, 64 << 20, "log_max_bytes")
         clamp(&logKeep, 1, 10, "log_keep")
         language = language.trimmingCharacters(in: .whitespaces).lowercased()
-        if language.isEmpty { language = "auto" }
+        if language.isEmpty { language = Config().language }
         if Log.Level(name: logLevel) == nil {
             notes.append("log_level \"\(logLevel)\" unknown, using info")
             logLevel = "info"

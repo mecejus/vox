@@ -158,6 +158,25 @@ letter endings.
   up to five times, and a decoder loop is cut off. Output on the 24 sentences
   is unchanged.
 
+## Default model: `small`, English (2026-12-15)
+
+The default changed from `large-v3-turbo-q5_0` with language `auto` to `small`
+with language `en`. The numbers above this section are for the old default.
+Short clips made with `say`, half of the first two rows with added noise,
+language `auto`; time is the median spent in the model.
+
+| clips | large-v3-turbo | small |
+|---|---|---|
+| English (18) | 2.2 s, WER 0.006 | 0.65 s, WER 0.011 |
+| Lithuanian (6) | 2.3 s, WER 0.029 | 0.78 s, WER 0.676 |
+| Lithuanian, clean (12) | 2.3 s, WER 0.099 | 0.82 s, WER 0.630 |
+| French (8) | 2.1 s, WER 0.000 | 0.49 s, WER 0.015 |
+| Spanish (8) | 2.1 s, WER 0.000 | 0.50 s, WER 0.000 |
+
+`small` is not usable for Lithuanian, even with the language set. Use
+`large-v3-turbo` for that. With language `en`, the 18 English clips took
+0.40-0.62 s.
+
 ## Soak test: 1 hour
 
 ```bash
